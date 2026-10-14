@@ -6,18 +6,18 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-pub enum ZenoId {
+pub enum NoteId {
     Timestamp(String),
     Uuid(String),
     Luhmann(String),
 }
 
-impl fmt::Display for ZenoId {
+impl fmt::Display for NoteId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ZenoId::Timestamp(id) => write!(f, "{}", id),
-            ZenoId::Uuid(id) => write!(f, "{}", id),
-            ZenoId::Luhmann(id) => write!(f, "{}", id),
+            NoteId::Timestamp(id) => write!(f, "{}", id),
+            NoteId::Uuid(id) => write!(f, "{}", id),
+            NoteId::Luhmann(id) => write!(f, "{}", id),
         }
     }
 }

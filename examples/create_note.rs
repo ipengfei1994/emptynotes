@@ -1,7 +1,7 @@
-use zeno::error::ZenoError;
-use zeno::workflow::inbox::Inbox;
+use emptynotes::error::AppError;
+use emptynotes::workflow::inbox::Inbox;
 
-fn main() -> Result<(), ZenoError> {
+fn main() -> Result<(), AppError> {
     let inbox = Inbox::new("data/inbox");
     let zettel = inbox.create_zettel(
         "20250424120000".to_string(),

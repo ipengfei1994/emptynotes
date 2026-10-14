@@ -1,9 +1,9 @@
-use crate::id::ZenoId;
+use crate::id::NoteId;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct Link {
-    pub from: ZenoId,
-    pub to: ZenoId,
+    pub from: NoteId,
+    pub to: NoteId,
     pub description: Option<String>,
 }

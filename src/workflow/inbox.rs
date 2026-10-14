@@ -1,5 +1,5 @@
-use crate::error::ZenoError;
-use crate::id::ZenoId;
+use crate::error::AppError;
+use crate::id::NoteId;
 use crate::models::zettel::Zettel;
 use crate::storage::json::inbox::JsonInbox;
 use crate::storage::traits::ZettelStorage;
@@ -20,9 +20,9 @@ impl Inbox {
         }
     }
 
-    pub fn create_zettel(&self, id: String, title: String, content: String) -> Result<Zettel, ZenoError> {
+    pub fn create_zettel(&self, id: String, title: String, content: String) -> Result<Zettel, AppError> {
         let zettel = Zettel {
-            id: ZenoId::Timestamp(id),
+            id: NoteId::Timestamp(id),
             title,
             content,
             created_at: Utc::now(),
@@ -33,21 +33,21 @@ impl Inbox {
         Ok(zettel)
     }
 
-    pub fn load_zettel(&self, id: &str) -> Result<Zettel, ZenoError> {
+    pub fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
         self.storage.load_zettel(id)
     }
 
-    pub fn save_zettel(&self, zettel: &Zettel) -> Result<(), ZenoError> {
+    pub fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError> {
         self.storage.save_zettel(zettel)
     }
 }
 
 impl ZettelStorage for Inbox {
-    fn save_zettel(&self, zettel: &Zettel) -> Result<(), ZenoError> {
+    fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError> {
         self.storage.save_zettel(zettel)
     }
 
-    fn load_zettel(&self, id: &str) -> Result<Zettel, ZenoError> {
+    fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
         self.storage.load_zettel(id)
     }
 }

@@ -1,11 +1,11 @@
-use crate::error::ZenoError;
+use crate::error::AppError;
 use crate::workflow::inbox::Inbox;
 use crate::workflow::archive::Archive;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
 
-pub fn export_zettel(id: &str, inbox_path: &str, archive_path: &str, export_dir: &str) -> Result<String, ZenoError> {
+pub fn export_zettel(id: &str, inbox_path: &str, archive_path: &str, export_dir: &str) -> Result<String, AppError> {
     // Try to load the zettel from inbox first
     let inbox = Inbox::new(inbox_path);
     let zettel = match inbox.load_zettel(id) {

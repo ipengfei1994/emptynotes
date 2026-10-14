@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 
    #[derive(Parser)]
    #[command(author, version, about, long_about = None)]
-   pub struct ZenoArgs {
+   pub struct CliArgs {
        #[command(subcommand)]
        pub command: Commands,
 

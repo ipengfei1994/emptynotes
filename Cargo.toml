@@ -1,5 +1,5 @@
 [package]
-name = "zeno"
+name = "emptynotes"
 version = "1.0.0"
 description = "A command-line Zettelkasten system for organizing notes."
 authors = ["x2705"]
@@ -7,7 +7,7 @@ license = "MIT"
 edition = "2024"
 
 [lib]
-name = "zeno"
+name = "emptynotes"
 path = "src/lib.rs"
 
 [dependencies]
@@ -24,7 +24,7 @@ tempfile = "3.2"
 criterion = "0.5"
 
 [[bin]]
-name = "zeno"
+name = "emptynotes"
 path = "src/main.rs"
 
 [[bench]]

@@ -1,4 +1,4 @@
-use crate::error::ZenoError;
+use crate::error::AppError;
 use crate::models::zettel::Zettel;
 use crate::storage::json::archive::JsonArchive;
 use crate::storage::traits::ZettelStorage;
@@ -18,22 +18,22 @@ impl Archive {
         }
     }
 
-    pub fn archive_zettel(&self, zettel: Zettel) -> Result<(), ZenoError> {
+    pub fn archive_zettel(&self, zettel: Zettel) -> Result<(), AppError> {
         self.storage.save_zettel(&zettel)?;
         Ok(())
     }
 
-    pub fn load_zettel(&self, id: &str) -> Result<Zettel, ZenoError> {
+    pub fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
         self.storage.load_zettel(id)
     }
 }
 
 impl ZettelStorage for Archive {
-    fn save_zettel(&self, zettel: &Zettel) -> Result<(), ZenoError> {
+    fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError> {
         self.storage.save_zettel(zettel)
     }
 
-    fn load_zettel(&self, id: &str) -> Result<Zettel, ZenoError> {
+    fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
         self.storage.load_zettel(id)
     }
 }

@@ -1,12 +1,12 @@
-use crate::error::ZenoError;
-   use crate::cli::parser::{ZenoArgs, Commands};
+use crate::error::AppError;
+   use crate::cli::parser::{CliArgs, Commands};
    use crate::workflow::inbox::Inbox;
    use crate::workflow::archive::Archive;
    use crate::workflow::export;
    use std::io;
    use std::fs;
 
-   pub fn run(args: ZenoArgs) -> Result<(), ZenoError> {
+   pub fn run(args: CliArgs) -> Result<(), AppError> {
        match args.command {
            Commands::Create { id_type } => {
                let inbox = Inbox::new(&args.inbox_path);
@@ -23,8 +23,8 @@ use crate::error::ZenoError;
                let inbox = Inbox::new(&args.inbox_path);
                let archive = Archive::new(&args.archive_path);
                let zettel = inbox.load_zettel(&id).map_err(|e| match e {
-                   ZenoError::Io(err) if err.kind() == io::ErrorKind::NotFound => {
-                       ZenoError::Io(io::Error::new(io::ErrorKind::NotFound, format!("Note with ID {} not found in inbox", id)))
+                   AppError::Io(err) if err.kind() == io::ErrorKind::NotFound => {
+                       AppError::Io(io::Error::new(io::ErrorKind::NotFound, format!("Note with ID {} not found in inbox", id)))
                    }
                    _ => e,
                })?;
@@ -43,7 +43,7 @@ use crate::error::ZenoError;
                } else if source == "archive" {
                    &args.archive_path
                } else {
-                   return Err(ZenoError::Io(io::Error::new(io::ErrorKind::InvalidInput, "Source must be 'inbox' or 'archive'")));
+                   return Err(AppError::Io(io::Error::new(io::ErrorKind::InvalidInput, "Source must be 'inbox' or 'archive'")));
                };
 
                println!("Listing notes in {}:", source);

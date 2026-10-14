@@ -1,4 +1,4 @@
-use crate::error::ZenoError;
+use crate::error::AppError;
 use crate::models::reference::Reference;
 use crate::storage::json::references::JsonReferences;
 use crate::storage::traits::ReferenceStorage;
@@ -19,7 +19,7 @@ impl References {
         }
     }
 
-    pub fn add_reference(&self, url: String, title: Option<String>) -> Result<Reference, ZenoError> {
+    pub fn add_reference(&self, url: String, title: Option<String>) -> Result<Reference, AppError> {
         let reference = Reference {
             url,
             title,
@@ -29,7 +29,7 @@ impl References {
         Ok(reference)
     }
 
-    pub fn load_reference(&self, url: &str) -> Result<Reference, ZenoError> {
+    pub fn load_reference(&self, url: &str) -> Result<Reference, AppError> {
         self.storage.load_reference(url)
     }
 }

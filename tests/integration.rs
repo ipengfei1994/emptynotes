@@ -1,13 +1,13 @@
 use tempfile::tempdir;
-use zeno::error::ZenoError;
-use zeno::workflow::inbox::Inbox;
+use emptynotes::error::AppError;
+use emptynotes::workflow::inbox::Inbox;
 
 #[test]
-fn test_create_zettel() -> Result<(), ZenoError> {
+fn test_create_zettel() -> Result<(), AppError> {
     let temp_dir = tempdir()?;
     let inbox_dir = temp_dir.path().join("inbox");
     let inbox_path = inbox_dir.to_str().ok_or_else(|| {
-        ZenoError::Io(std::io::Error::new(
+        AppError::Io(std::io::Error::new(
             std::io::ErrorKind::Other,
             "Invalid path",
         ))
@@ -24,11 +24,11 @@ fn test_create_zettel() -> Result<(), ZenoError> {
 }
 
 #[test]
-fn test_load_zettel() -> Result<(), ZenoError> {
+fn test_load_zettel() -> Result<(), AppError> {
     let temp_dir = tempdir()?;
     let inbox_dir = temp_dir.path().join("inbox");
     let inbox_path = inbox_dir.to_str().ok_or_else(|| {
-        ZenoError::Io(std::io::Error::new(
+        AppError::Io(std::io::Error::new(
             std::io::ErrorKind::Other,
             "Invalid path",
         ))

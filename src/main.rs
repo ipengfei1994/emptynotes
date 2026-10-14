@@ -1,9 +1,9 @@
 use clap::Parser;
-use zeno::cli::parser::ZenoArgs;
-use zeno::error::ZenoError;
+use emptynotes::cli::parser::CliArgs;
+use emptynotes::error::AppError;
 
-fn main() -> Result<(), ZenoError> {
-    let args = ZenoArgs::parse();
-    zeno::cli::commands::run(args)?;
+fn main() -> Result<(), AppError> {
+    let args = CliArgs::parse();
+    emptynotes::cli::commands::run(args)?;
     Ok(())
 }

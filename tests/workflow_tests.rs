@@ -1,23 +1,23 @@
-use zeno::workflow::inbox::Inbox;
-use zeno::workflow::archive::Archive;
-use zeno::workflow::references::References;
-use zeno::workflow::export;
-use zeno::error::ZenoError;
-use zeno::id::ZenoId;
+use emptynotes::workflow::inbox::Inbox;
+use emptynotes::workflow::archive::Archive;
+use emptynotes::workflow::references::References;
+use emptynotes::workflow::export;
+use emptynotes::error::AppError;
+use emptynotes::id::NoteId;
 use tempfile::tempdir;
 use std::fs;
 
 #[test]
-fn test_archive_zettel() -> Result<(), ZenoError> {
+fn test_archive_zettel() -> Result<(), AppError> {
     let temp_dir = tempdir()?;
     let inbox_dir = temp_dir.path().join("inbox");
     let archive_dir = temp_dir.path().join("archive");
     let inbox_path = inbox_dir
         .to_str()
-        .ok_or_else(|| ZenoError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
+        .ok_or_else(|| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
     let archive_path = archive_dir
         .to_str()
-        .ok_or_else(|| ZenoError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
+        .ok_or_else(|| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
 
     let inbox = Inbox::new(inbox_path);
     let archive = Archive::new(archive_path);
@@ -38,20 +38,20 @@ fn test_archive_zettel() -> Result<(), ZenoError> {
 }
 
 #[test]
-fn test_export_zettel() -> Result<(), ZenoError> {
+fn test_export_zettel() -> Result<(), AppError> {
     let temp_dir = tempdir()?;
     let inbox_dir = temp_dir.path().join("inbox");
     let export_dir = temp_dir.path().join("export");
     let archive_dir = temp_dir.path().join("archive"); // 绑定临时值
     let inbox_path = inbox_dir
         .to_str()
-        .ok_or_else(|| ZenoError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
+        .ok_or_else(|| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
     let export_path = export_dir
         .to_str()
-        .ok_or_else(|| ZenoError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
+        .ok_or_else(|| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
     let archive_path = archive_dir
         .to_str()
-        .ok_or_else(|| ZenoError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
+        .ok_or_else(|| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
 
     let inbox = Inbox::new(inbox_path);
 
@@ -60,7 +60,7 @@ fn test_export_zettel() -> Result<(), ZenoError> {
     let zettel = inbox.create_zettel(id.clone(), "Test Note".to_string(), "Test content.".to_string())?;
 
     // Verify the zettel before export
-    assert_eq!(zettel.id, ZenoId::Timestamp(id.clone()));
+    assert_eq!(zettel.id, NoteId::Timestamp(id.clone()));
     assert_eq!(zettel.title, "Test Note");
     assert_eq!(zettel.content, "Test content.");
 
@@ -78,12 +78,12 @@ fn test_export_zettel() -> Result<(), ZenoError> {
 }
 
 #[test]
-fn test_add_reference() -> Result<(), ZenoError> {
+fn test_add_reference() -> Result<(), AppError> {
     let temp_dir = tempdir()?;
     let refs_dir = temp_dir.path().join("references");
     let refs_path = refs_dir
         .to_str()
-        .ok_or_else(|| ZenoError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
+        .ok_or_else(|| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
 
     let references = References::new(refs_path);
 
