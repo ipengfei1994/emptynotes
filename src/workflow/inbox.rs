@@ -46,6 +46,28 @@ impl Inbox {
         self.storage.save_zettel(zettel)
     }
 
+    /// List every zettel currently sitting in the inbox, newest first.
+    /// Used by the desktop GUI to render the capture queue.
+    pub fn list(&self) -> Result<Vec<Zettel>, AppError> {
+        let mut items = Vec::new();
+        if !Path::new(&self.path).exists() {
+            return Ok(items);
+        }
+        for entry in fs::read_dir(&self.path)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            match self.storage.load_zettel(&path.file_stem().unwrap().to_string_lossy()) {
+                Ok(z) => items.push(z),
+                Err(_) => continue,
+            }
+        }
+        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        Ok(items)
+    }
+
     /// Delete a zettel file from the inbox. The inbox must be emptied by processing,
     /// so this is the other half of archiving.
     pub fn remove_zettel(&self, id: &str) -> Result<(), AppError> {
