@@ -24,7 +24,7 @@ fn test_archive_zettel() -> Result<(), AppError> {
 
     // Create a zettel in inbox
     let id = "20250425120000".to_string();
-    let zettel = inbox.create_zettel(id.clone(), "Test Note".to_string(), "Test content.".to_string())?;
+    let zettel = inbox.create_zettel(NoteId::Timestamp(id.clone()), "Test Note".to_string(), "Test content.".to_string())?;
 
     // Archive the zettel
     archive.archive_zettel(zettel.clone())?;
@@ -34,6 +34,38 @@ fn test_archive_zettel() -> Result<(), AppError> {
     assert_eq!(archived_zettel.id, zettel.id);
     assert_eq!(archived_zettel.title, "Test Note");
     assert_eq!(archived_zettel.content, "Test content.");
+    Ok(())
+}
+
+#[test]
+fn test_archive_moves_out_of_inbox() -> Result<(), AppError> {
+    let temp_dir = tempdir()?;
+    let inbox_dir = temp_dir.path().join("inbox");
+    let archive_dir = temp_dir.path().join("archive");
+    let inbox_path = inbox_dir
+        .to_str()
+        .ok_or_else(|| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
+    let archive_path = archive_dir
+        .to_str()
+        .ok_or_else(|| AppError::Io(std::io::Error::new(std::io::ErrorKind::Other, "Invalid path")))?;
+
+    let inbox = Inbox::new(inbox_path);
+    let archive = Archive::new(archive_path);
+
+    let id = "20250425120000".to_string();
+    inbox.create_zettel(
+        NoteId::Timestamp(id.clone()),
+        "Test Note".to_string(),
+        "Test content.".to_string(),
+    )?;
+
+    // Archiving must MOVE the note out of the inbox, not copy it.
+    inbox.archive_to(&archive, &id)?;
+
+    assert!(!inbox_dir.join(format!("{}.json", id)).exists(), "inbox must be drained");
+    assert!(archive_dir.join(format!("{}.json", id)).exists(), "archive must hold the note");
+    let loaded = archive.load_zettel(&id)?;
+    assert_eq!(loaded.title, "Test Note");
     Ok(())
 }
 
@@ -57,7 +89,7 @@ fn test_export_zettel() -> Result<(), AppError> {
 
     // Create a zettel in inbox
     let id = "20250425120000".to_string();
-    let zettel = inbox.create_zettel(id.clone(), "Test Note".to_string(), "Test content.".to_string())?;
+    let zettel = inbox.create_zettel(NoteId::Timestamp(id.clone()), "Test Note".to_string(), "Test content.".to_string())?;
 
     // Verify the zettel before export
     assert_eq!(zettel.id, NoteId::Timestamp(id.clone()));

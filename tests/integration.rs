@@ -1,5 +1,6 @@
 use tempfile::tempdir;
 use emptynotes::error::AppError;
+use emptynotes::id::NoteId;
 use emptynotes::workflow::inbox::Inbox;
 
 #[test]
@@ -14,7 +15,7 @@ fn test_create_zettel() -> Result<(), AppError> {
     })?;
     let inbox = Inbox::new(inbox_path);
     let zettel = inbox.create_zettel(
-        "20250425120000".to_string(),
+        NoteId::Timestamp("20250425120000".to_string()),
         "Test Note".to_string(),
         "Test content.".to_string(),
     )?;
@@ -38,7 +39,7 @@ fn test_load_zettel() -> Result<(), AppError> {
     // First, create a zettel
     let id = "20250425120000".to_string();
     let zettel = inbox.create_zettel(
-        id.clone(),
+        NoteId::Timestamp(id.clone()),
         "Test Note".to_string(),
         "Test content.".to_string(),
     )?;

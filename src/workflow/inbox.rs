@@ -3,26 +3,31 @@ use crate::id::NoteId;
 use crate::models::zettel::Zettel;
 use crate::storage::json::inbox::JsonInbox;
 use crate::storage::traits::ZettelStorage;
+use crate::workflow::archive::Archive;
 use chrono::Utc;
 use std::fs;
+use std::io;
+use std::path::Path;
 
 pub struct Inbox {
+    path: String,
     storage: JsonInbox,
 }
 
 impl Inbox {
     pub fn new(path: &str) -> Self {
-        if !std::path::Path::new(path).exists() {
+        if !Path::new(path).exists() {
             fs::create_dir_all(path).expect("Failed to create inbox directory");
         }
         Inbox {
+            path: path.to_string(),
             storage: JsonInbox::new(path),
         }
     }
 
-    pub fn create_zettel(&self, id: String, title: String, content: String) -> Result<Zettel, AppError> {
+    pub fn create_zettel(&self, id: NoteId, title: String, content: String) -> Result<Zettel, AppError> {
         let zettel = Zettel {
-            id: NoteId::Timestamp(id),
+            id,
             title,
             content,
             created_at: Utc::now(),
@@ -39,6 +44,29 @@ impl Inbox {
 
     pub fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError> {
         self.storage.save_zettel(zettel)
+    }
+
+    /// Delete a zettel file from the inbox. The inbox must be emptied by processing,
+    /// so this is the other half of archiving.
+    pub fn remove_zettel(&self, id: &str) -> Result<(), AppError> {
+        let file_path = Path::new(&self.path).join(format!("{}.json", id));
+        fs::remove_file(file_path)?;
+        Ok(())
+    }
+
+    /// Move a zettel from the inbox to the archive: load -> save -> remove.
+    /// Archiving is a move, not a copy: the inbox is a queue that must drain.
+    pub fn archive_to(&self, archive: &Archive, id: &str) -> Result<Zettel, AppError> {
+        let zettel = self.load_zettel(id).map_err(|e| match e {
+            AppError::Io(err) if err.kind() == io::ErrorKind::NotFound => AppError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Note with ID {} not found in inbox", id),
+            )),
+            _ => e,
+        })?;
+        archive.archive_zettel(zettel.clone())?;
+        self.remove_zettel(id)?;
+        Ok(zettel)
     }
 }
 
