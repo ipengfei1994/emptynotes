@@ -1,3 +1,7 @@
 /target
 
 .workbuddy/
+
+# 内部文档与设计预览：仅本地保留，不进仓库
+docs/
+icon-preview.html
