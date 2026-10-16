@@ -1,5 +1,6 @@
 use crate::error::AppError;
 use crate::id::NoteId;
+use crate::models::material::{MaterialState, SourceKind};
 use crate::models::zettel::Zettel;
 use crate::storage::json::inbox::JsonInbox;
 use crate::storage::traits::ZettelStorage;
@@ -33,6 +34,12 @@ impl Inbox {
             created_at: Utc::now(),
             updated_at: Utc::now(),
             links: Vec::new(),
+            source_kind: SourceKind::Manual,
+            source_title: None,
+            source_url: None,
+            excerpt: None,
+            tags: Vec::new(),
+            state: MaterialState::Inbox,
         };
         self.storage.save_zettel(&zettel)?;
         Ok(zettel)

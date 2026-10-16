@@ -1,0 +1,13 @@
+{
+  "id": { "Timestamp": "20261014110000" },
+  "title": "白板照片：手写体识别",
+  "content": "以下为白板照片的 OCR 结果，手写体识别不完整，部分行丢失，仅作整理中阶段的原料：\n\n无相笔记的核心诉求，是想收纳一姻 raw 的收集\n输入 → 卡片 → 连接 → 结构笔记\nContent of the note.\nContent of the note.\nThis is a sample note content.\n先捕获，再整理，后连接，最后归档。",
+  "created_at": "2026-10-14T11:00:00Z",
+  "updated_at": "2026-10-14T11:00:00Z",
+  "source_kind": "ImageOcr",
+  "source_title": null,
+  "source_url": null,
+  "excerpt": null,
+  "tags": ["OCR", "架构"],
+  "state": "Inbox"
+}

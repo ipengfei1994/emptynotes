@@ -1,0 +1,15 @@
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<!-- EmptyNotes 图标 · 夜（2026-10-16 依参考稿重制）。
+     深墨底 #16161A；顶卡用深色模式朱砂 #C65A50（对齐主题 dark danger token），
+     顶面浅一档 #CE7268；描边与卡沿用米白 #E8E4DC（对齐主题 dark foreground），
+     顶沿灰 #8A857D。几何同昼版。 -->
+<path fill="#16161A" d="M2 0H22A2 2 0 0 1 24 2V22A2 2 0 0 1 22 24H2A2 2 0 0 1 0 22V2A2 2 0 0 1 2 0Z"/>
+<path fill="#CE7268" d="M9 6L15 6A1.5 1.5 0 0 1 16.5 7.5L18 11L6 11L7.5 7.5A1.5 1.5 0 0 1 9 6Z"/>
+<path fill="#C65A50" d="M7.5 7L16.5 7L18 11L6 11Z"/>
+<path fill="#E8E4DC" d="M6.32 10.25L17.68 10.25L18 11L6 11Z"/>
+<path d="M9 6L15 6A1.5 1.5 0 0 1 16.5 7.5L18 11L6 11L7.5 7.5A1.5 1.5 0 0 1 9 6Z" stroke="#E8E4DC" stroke-width="0.7" stroke-linejoin="round"/>
+<path fill="#8A857D" d="M7.25 12L16.75 12A0.5 0.5 0 0 1 17.25 12.5L6.75 12.5A0.5 0.5 0 0 1 7.25 12Z"/>
+<path fill="#E8E4DC" d="M6.75 12.5L17.25 12.5L17.25 13.5A0.5 0.5 0 0 1 16.75 14L7.25 14A0.5 0.5 0 0 1 6.75 13.5Z"/>
+<path fill="#8A857D" d="M8 15L16 15A0.5 0.5 0 0 1 16.5 15.5L7.5 15.5A0.5 0.5 0 0 1 8 15Z"/>
+<path fill="#E8E4DC" d="M7.5 15.5L16.5 15.5L16.5 16.5A0.5 0.5 0 0 1 16 17L8 17A0.5 0.5 0 0 1 7.5 16.5Z"/>
+</svg>

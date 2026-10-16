@@ -5,6 +5,7 @@ description = "无相笔记 (EmptyNotes) — a calm desktop Zettelkasten for cap
 authors = ["ipengfei1994"]
 license = "MIT"
 edition = "2024"
+default-run = "emptynotes"
 
 [lib]
 name = "emptynotes"
@@ -18,7 +19,7 @@ chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
 uuid = { version = "1.0", features = ["v4", "serde"] }
 sha2 = "0.10"
-gpui = "0.2.2"
+gpui-kit = "0.7"
 
 [dev-dependencies]
 tempfile = "3.2"
