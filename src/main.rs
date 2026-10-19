@@ -782,31 +782,31 @@ impl RootView {
 }
 
 impl gpui::Render for RootView {
-    fn render(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
         let state = self.state.read(cx);
         let state_entity = self.state.clone();
         let theme = cx.theme();
 
-        // Esc：关掉出手选择器优先，否则关掉呼吸条。
-        let esc_entity = state_entity.clone();
-        window.on_key_event::<KeyDownEvent>(move |event, _phase, window, cx| {
-            if event.keystroke.key == "Escape" {
-                esc_entity.update(cx, |state, cx| {
-                    if state.connect.is_some() {
-                        state.cancel_connect(window, cx);
-                    } else if state.capture.is_some() {
-                        state.cancel_capture(window, cx);
-                    }
-                });
-            }
-        });
-
         // 界面连续统 L4：整个窗口 = 一张卡的全幅展开态。
+        // Esc 在根元素的 paint 阶段注册（on_key_down 内部转调 window.on_key_event，
+        // 不能在 render 顶层直接调，否则 Prepaint 阶段触发 debug_assert_paint panic）。
+        let esc_entity = state_entity.clone();
         v_flex()
             .relative()
             .size_full()
             .bg(theme.muted) // 书桌：中性底，衬托纸卡
             .text_color(theme.foreground)
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "Escape" {
+                    esc_entity.update(cx, |state, cx| {
+                        if state.connect.is_some() {
+                            state.cancel_connect(window, cx);
+                        } else if state.capture.is_some() {
+                            state.cancel_capture(window, cx);
+                        }
+                    });
+                }
+            })
             .child(
                 div()
                     .flex_1()
