@@ -1,27 +1,22 @@
-//! 通用卡片组件 `CardView` 与左栏列表行 `CardRow`（PRD §3.1 解剖 8 标记 + §3.4 界面连续统）。
+//! 通用卡片组件 `CardView`（PRD §3.1 解剖 8 标记 + §3.4 界面连续统）。
 //!
 //! 设计原则：
 //! - **外壳 + 内容插槽组合**，不做 switch 上帝组件。`Card` 自带 `blocks`（解剖标记 #7），
 //!   正文区即内容插槽；连接点（#6）、来源（#8）、状态（#4）、类型（#5）、ID（#2）是外壳的固定槽位。
-//! - **同一组件两种密度**：`CardView::full` 是 L3 展开态（中栏阅读）；`CardRow` 是 Compress
-//!   列表行（左栏），二者共用 `Card` 与同一套状态/类型/连接渲染函数，保证视觉语言不分叉。
-//! - **主题跟随**：浅色=纸白墨、深色=深墨米白；朱砂仅用于状态点与连线，不做装饰（与 PRD §6 一致）。
+//! - **L3 展开态专用**：三栏时代的左栏列表行（Compress 态）已随货架一并删除——
+//!   「一切皆是卡片」不再用列表罗列卡片，开机即一张卡的全幅展开。
+//! - **主题跟随**：浅色=纸白墨、深色=深墨米白；朱砂仅用于状态点与引线，不做装饰（与 PRD §6 一致）。
 //! - **类型安全**：用 `#[derive(IntoElement)]` + `impl RenderOnce`，`cx.theme()` 在 `render` 内取色，
 //!   与 gpui-kit 现有组件（Badge/Tag）同构。
 
-use std::rc::Rc;
-
 use gpui::{
-    App, ClickEvent, Div, ElementId, FontWeight, Hsla, IntoElement, InteractiveElement,
-    RenderOnce, Stateful, StatefulInteractiveElement, Window,
+    App, Div, FontWeight, Hsla, IntoElement, RenderOnce, Window,
 };
 use gpui_kit::*;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Collapsible;
 use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex, Icon};
-use gpui_kit::component::badge::Badge;
 use gpui_kit::prelude::FluentBuilder;
 
 use crate::card::{Block, BlockKind, Card, CardId, CardKind, CardStatus, Link, Provenance, SourceKind};
@@ -36,7 +31,7 @@ pub struct CardView {
 }
 
 impl CardView {
-    /// 以一张卡构建全幅视图（中栏阅读 / Expand 算子的产物）。
+    /// 以一张卡构建全幅视图（Expand 算子的产物 = 一张卡即界面时的卡身）。
     pub fn full(card: Card) -> Self {
         Self { card }
     }
@@ -104,131 +99,6 @@ impl RenderOnce for CardView {
     }
 }
 
-/// 左栏列表行（Compress 态）。实现 `SidebarItem`，可直接塞进 `SidebarGroup`。
-///
-/// 与 `CardView` 共享 `kind_icon` / `status_color` / `short_id`，保证列表行与全幅卡
-/// 的视觉语言同源——这正是「一切皆是卡片」在界面层的体现。
-#[derive(Clone)]
-pub struct CardRow {
-    card: Option<Card>,
-    hint: Option<String>,
-    selected: bool,
-    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    collapsed: bool,
-}
-
-impl CardRow {
-    /// 由一张卡构建可点击的列表行。
-    pub fn from_card(
-        card: Card,
-        selected: bool,
-        on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    ) -> Self {
-        Self {
-            card: Some(card),
-            hint: None,
-            selected,
-            on_click,
-            collapsed: false,
-        }
-    }
-
-    /// 空状态提示行（不可点击）。
-    pub fn hint(text: &str) -> Self {
-        Self {
-            card: None,
-            hint: Some(text.to_string()),
-            selected: false,
-            on_click: Rc::new(|_, _, _| {}),
-            collapsed: false,
-        }
-    }
-
-    /// 渲染为单一具体类型 `Stateful<Div>`（`.id()` 把 `Div` 包成 `Stateful<Div>`），
-    /// 供 `RailEntry` 在 `match` 两个分支时统一返回类型。
-    pub fn element(self, id: ElementId, theme: &Theme) -> Stateful<Div> {
-        card_row_div(self.card, self.hint, self.selected, self.on_click, id, theme)
-    }
-}
-
-/// 列表行实际布局。抽出为自由函数，使 `RenderOnce`（无 id）与 `SidebarItem`（带 id）共用同一套渲染，
-/// 避免两份视觉分叉——这是「界面无 chrome 残留」在工程上的直接要求。
-fn card_row_div(
-    card: Option<Card>,
-    hint: Option<String>,
-    selected: bool,
-    on_click: Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>,
-    id: ElementId,
-    theme: &Theme,
-) -> Stateful<Div> {
-    // 先 `.id()` 把 Div 包成 Stateful<Div>：`on_click` 仅定义在 StatefulInteractiveElement 上，
-    // 而 Div 只实现 InteractiveElement、未实现 StatefulInteractiveElement（gpui 0.2.2 的设计）。
-    // 这与 gpui-kit 自带组件（如 Button）的 `.id("label").on_click(...)` 写法一致。
-    let base = div().id(id).w_full().px_2().py(px(5.));
-
-    if let Some(text) = hint {
-        return base.text_color(theme.muted_foreground).child(text);
-    }
-
-    let card = card.expect("CardRow::hint 已特判");
-    let dot = status_color(card.status, theme);
-
-    // 用 Div 固有 `on_click(&mut self)`（而非 StatefulInteractiveElement 的链式 `on_click(self)`），
-    // 绑定到 `let mut` 上，规避右值上 `&mut self` 与链式 `self` 的方法解析歧义。
-    base.rounded(px(4.))
-        .when(selected, |this| this.bg(theme.sidebar_accent))
-        .when(!selected, |this| {
-            this.hover(|this| this.bg(theme.sidebar_accent.opacity(0.45)))
-        })
-        .on_click(move |ev, window, cx| on_click(ev, window, cx))
-        .child(
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap_x_2()
-                .child(kind_icon(&card.kind, selected, theme).mt(px(1.)))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap(px(1.))
-                        .child(
-                            div()
-                                .text_sm()
-                                .when(selected, |this| this.font_weight(FontWeight::MEDIUM))
-                                .truncate()
-                                .child(card.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .truncate()
-                                .child(format!(
-                                    "{} · {}",
-                                    card.provenance.source_kind.label(),
-                                    short_id(&card.id)
-                                )),
-                        ),
-                )
-                .when(!card.links.is_empty(), |this| {
-                    this.child(Badge::new().count(card.links.len()))
-                })
-                .child(div().size(px(7.)).rounded_full().bg(dot).mt(px(5.))),
-        )
-}
-
-impl Collapsible for CardRow {
-    fn collapsed(mut self, collapsed: bool) -> Self {
-        self.collapsed = collapsed;
-        self
-    }
-
-    fn is_collapsed(&self) -> bool {
-        self.collapsed
-    }
-}
-
 // ──────────────────────────────────────────────────────────── 解剖标记渲染函数
 
 /// 解剖标记 #4：状态点颜色。临时=朱砂（待处理提醒）、整理中=赭石、已连接=黛蓝、已归档=暖灰。
@@ -258,7 +128,7 @@ fn kind_icon(kind: &CardKind, active: bool, theme: &Theme) -> Icon {
     })
 }
 
-/// 解剖标记 #2：唯一坐标 ID 的短形式（取尾部 4 位，列表与卡片共用）。
+/// 解剖标记 #2：唯一坐标 ID 的短形式（取尾部 4 位）。
 fn short_id(id: &CardId) -> String {
     let s = id.to_string();
     let tail = &s[s.len().saturating_sub(4)..];
