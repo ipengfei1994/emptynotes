@@ -66,6 +66,10 @@ const READING_MEASURE: f32 = 700.;
 const REGISTRY_CAP: usize = 6;
 /// 今日重映推送条数。
 const FEED_COUNT: usize = 3;
+/// 屏幕边缘呼吸线：静默吸气成功后的呼吸时长（ms）。
+const EDGE_BREATH_MS: u64 = 4000;
+/// 按了热键但没选中内容时的轻呼吸时长（ms）——只示意「听到了」，不造空卡。
+const EDGE_BREATH_EMPTY_MS: u64 = 1200;
 
 /// 呼吸线吸入条的草稿：一次 ⌥⇧C / ⌥⇧X 捕捉的成果，待在条里确认。
 ///
@@ -85,6 +89,8 @@ struct CaptureDraft {
     captured_at: DateTime<Utc>,
     /// 是否真捕到了新文字（与捕前剪贴板不同）。
     got_text: bool,
+    /// 捕捉发生时前台是不是 EmptyNotes 自己（决定「纸条」还是「静默吸气」）。
+    we_are_foreground: bool,
 }
 
 impl From<platform::CapturedText> for CaptureDraft {
@@ -97,6 +103,7 @@ impl From<platform::CapturedText> for CaptureDraft {
             media_dib: c.media,
             captured_at: Utc::now(),
             got_text: c.got_text,
+            we_are_foreground: c.we_are_foreground,
         }
     }
 }
@@ -225,11 +232,10 @@ impl AppState {
                     ticks = ticks.wrapping_add(1);
                     let draft = signal.lock().unwrap().take();
                     if let Some(draft) = draft {
-                        let _ = cx.update_window(wnd, |_, _, cx| {
+                        let _ = cx.update_window(wnd, |_, window, cx| {
                             if let Some(state) = this.upgrade() {
                                 state.update(cx, |state, cx| {
-                                    state.open_capture(draft);
-                                    cx.notify();
+                                    state.open_capture(draft, window, cx);
                                 });
                             }
                         });
@@ -357,9 +363,43 @@ impl AppState {
             .collect()
     }
 
-    /// 打开呼吸线吸入条（热键捕到内容时）。
-    fn open_capture(&mut self, draft: CaptureDraft) {
+    /// 收到一次捕捉：按「前台是谁」分两条路。
+    ///
+    /// - **前台就是我们**（用户在应用里）：弹呼吸条纸条，请他补一句自己的话。
+    /// - **前台是别的 App（阅读场景）**：**不弹主界面**（会打断阅读）——直接
+    ///   静默吸气落盘为菩提，只在屏幕顶边呼吸一下作答，焦点原封不动。
+    fn open_capture(
+        &mut self,
+        draft: CaptureDraft,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
         self.capture = Some(draft);
+        let in_app = self
+            .capture
+            .as_ref()
+            .map(|d| d.we_are_foreground)
+            .unwrap_or(false);
+        if in_app {
+            // 纸条浮出，请他补一句自己的话。
+            cx.notify();
+            return;
+        }
+        // 阅读场景：静默吸气。捕到东西就落盘为菩提，并呼吸作答；
+        // 没捕到（没选中内容）也轻轻呼吸一下示意「听到了」，但不造空卡。
+        let has_content = self
+            .capture
+            .as_ref()
+            .map(|d| d.got_text || d.media_dib.is_some())
+            .unwrap_or(false);
+        if has_content {
+            self.confirm_capture(false, window, cx);
+            platform::pulse_edge_breath(EDGE_BREATH_MS);
+        } else {
+            self.capture = None;
+            platform::pulse_edge_breath(EDGE_BREATH_EMPTY_MS);
+        }
+        cx.notify();
     }
 
     /// 取消捕捉：丢弃草稿，清空输入。
@@ -1947,7 +1987,11 @@ fn main() {
             let cards_path = PathBuf::from("data/cards.json");
             let capture_signal = Arc::new(Mutex::new(None));
 
+            // 屏幕边缘呼吸线：阅读场景下的唯一反馈通道（独立线程，永不抢焦点）。
+            platform::spawn_edge_breath();
+
             // 全局热键 ⌥⇧C：命中即模拟 Ctrl+C 复制前台选区，连同出处线索写进共享槽。
+            // 命中后**不**把主窗口拉到前台——阅读场景由边缘呼吸线作答。
             platform::spawn_capture_hotkey({
                 let signal = Arc::clone(&capture_signal);
                 move |captured| {

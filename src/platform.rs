@@ -28,6 +28,10 @@ pub struct CapturedText {
     pub media: Option<Vec<u8>>,
     /// 是否捕到了新文字（与捕前剪贴板不同）。
     pub got_text: bool,
+    /// 捕捉发生时前台是不是 EmptyNotes 自己。
+    /// 是 → 纸条可以直接在应用里浮出（请补一句自己的话）；
+    /// 否（用户在读书）→ 静默吸气落盘，只用屏幕边缘呼吸线回一声，绝不抢前台。
+    pub we_are_foreground: bool,
 }
 
 // ──────────────────────────────────────────────────────────── Windows 实现
@@ -35,13 +39,13 @@ pub struct CapturedText {
 #[cfg(windows)]
 mod imp {
     use super::{CapturedText, OnceLock};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     // ---- 常量 ----
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
     const WM_HOTKEY: u32 = 0x0312;
     const HTCAPTION: usize = 2;
-    const SW_RESTORE: i32 = 9;
     const CF_UNICODETEXT: u32 = 13;
     const CF_DIB: u32 = 8;
     const MOD_ALT: u32 = 0x0001;
@@ -57,6 +61,27 @@ mod imp {
     const MOD_RELEASE_TIMEOUT: Duration = Duration::from_millis(1200);
     /// Ctrl+C 后等剪贴板更新的最长窗口（目标 App 异步响应）。
     const CLIPBOARD_WAIT: Duration = Duration::from_millis(600);
+
+    // ---- 屏幕边缘呼吸线（独立分层窗口，抢眼不抢焦点）----
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const LWA_ALPHA: u32 = 0x0000_0002;
+    const WM_PAINT: u32 = 0x000F;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_DESTROY: u32 = 0x0002;
+    const SM_CXSCREEN: i32 = 0;
+    /// 呼吸线粗细（物理像素，屏幕顶边）。
+    const EDGE_HEIGHT: i32 = 4;
+    /// 一次呼吸的周期（与卡内呼吸点同相位感：约 720ms 半周期）。
+    const EDGE_CYCLE_MS: u64 = 1400;
+    /// 呼吸线定时器步长。
+    const EDGE_TICK_MS: u32 = 60;
 
     #[repr(C)]
     struct Msg {
@@ -82,7 +107,32 @@ mod imp {
         fn ReleaseCapture() -> i32;
         fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
         fn GetAsyncKeyState(vkey: i32) -> i16;
-        fn SetForegroundWindow(hwnd: isize) -> i32;
+        // 边缘呼吸线（分层窗口 + GDI 实色填充，零新依赖）
+        fn RegisterClassW(class: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class: *const u16,
+            name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: isize,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetTimer(hwnd: isize, id: usize, elapse: u32, proc: usize) -> usize;
+        fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn GetDC(hwnd: isize) -> isize;
+        fn ReleaseDC(hwnd: isize, dc: isize) -> i32;
+        fn FillRect(dc: isize, rect: *const Rect, brush: isize) -> i32;
+        fn CreateSolidBrush(color: u32) -> isize;
+        fn InvalidateRect(hwnd: isize, rect: usize, erase: i32) -> i32;
+        fn PostQuitMessage(code: i32);
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn GetForegroundWindow() -> isize;
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
@@ -102,6 +152,28 @@ mod imp {
         fn GlobalUnlock(handle: isize) -> i32;
         fn GlobalSize(handle: isize) -> usize;
         fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        wnd_proc: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+        cls_extra: i32,
+        wnd_extra: i32,
+        instance: isize,
+        icon: isize,
+        cursor: isize,
+        background: isize,
+        menu_name: *const u16,
+        class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
     }
 
     static OUR_HWND: OnceLock<Option<isize>> = OnceLock::new();
@@ -148,13 +220,12 @@ mod imp {
         }
     }
 
-    /// 把主窗口带到前台（捕捉条要从其他应用手里拿回焦点）。
-    pub fn activate_our_window() {
-        if let Some(hwnd) = our_hwnd() {
-            unsafe {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
-            }
+    /// 前台窗口是不是我们自己（主界面就在眼前 → 纸条可以直接弹；
+    /// 用户在读书 → 静默吸气，绝不抢前台）。
+    pub fn is_our_window_foreground() -> bool {
+        match (our_hwnd(), unsafe { GetForegroundWindow() }) {
+            (Some(ours), fg) if fg != 0 => ours == fg,
+            _ => false,
         }
     }
 
@@ -293,6 +364,7 @@ mod imp {
     /// 完整捕捉流程：先记前台窗口 → 等 Alt/Shift 松开 → Ctrl+C → 轮询等剪贴板
     /// 更新 → 与捕前内容对比。与捕前相同（没选中新东西）则 `got_text = false`。
     pub fn capture_selection() -> CapturedText {
+        let we_are_foreground = is_our_window_foreground();
         let (app, window_title) = foreground_window();
         let before = read_clipboard_text();
         wait_modifiers_released(MOD_RELEASE_TIMEOUT);
@@ -313,6 +385,7 @@ mod imp {
             location: foreground_location(),
             media: None,
             got_text,
+            we_are_foreground,
         }
     }
 
@@ -369,6 +442,7 @@ mod imp {
 
     /// 截图热键流程：剪贴板里有图像就返回 DIB；否则回退为选中文字捕获。
     pub fn capture_screenshot() -> CapturedText {
+        let we_are_foreground = is_our_window_foreground();
         if let Some(dib) = read_clipboard_dib() {
             let (app, window_title) = foreground_window();
             return CapturedText {
@@ -378,9 +452,139 @@ mod imp {
                 location: foreground_location(),
                 media: Some(dib),
                 got_text: false,
+                we_are_foreground,
             };
         }
         capture_selection()
+    }
+
+    // ─────────────────── 屏幕边缘呼吸线 ───────────────────
+
+    /// 呼吸到期时刻（UNIX 毫秒）。> now 即显示，<= now 即隐藏。
+    static EDGE_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    /// 呼吸线的窗口过程：只处理绘制与销毁，其余交给 DefWindowProc。
+    unsafe extern "system" fn edge_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match msg {
+            WM_PAINT => unsafe {
+                // 朱砂 #B5443A（COLORREF 是 0x00BBGGRR）
+                let brush = CreateSolidBrush(0x003A_44B5);
+                let dc = GetDC(hwnd);
+                let rect = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 1 << 24, // 整条都填满，够宽
+                    bottom: EDGE_HEIGHT,
+                };
+                FillRect(dc, &rect, brush);
+                ReleaseDC(hwnd, dc);
+                0
+            },
+            WM_TIMER => {
+                // 心跳：按正弦相位调整窗透明度，形成呼吸（0.35 ↔ 0.90）。
+                let now = now_ms();
+                let until = EDGE_UNTIL.load(Ordering::SeqCst);
+                if now >= until {
+                    unsafe {
+                        ShowWindow(hwnd, SW_HIDE);
+                    }
+                } else {
+                    let phase = ((now % EDGE_CYCLE_MS) as f64 / EDGE_CYCLE_MS as f64)
+                        * std::f64::consts::TAU;
+                    let breath = 0.35 + 0.55 * (0.5 + 0.5 * phase.sin());
+                    // 收尾 800ms 内淡出，避免硬切消失。
+                    let left = (until - now).min(800) as f64 / 800.0;
+                    let alpha = (breath * left * 255.0).clamp(0.0, 255.0) as u8;
+                    unsafe {
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                        InvalidateRect(hwnd, 0, 0);
+                    }
+                }
+                0
+            }
+            WM_DESTROY => unsafe {
+                PostQuitMessage(0);
+                0
+            },
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    /// 启动呼吸线线程：建一条贴屏幕顶边、置顶、穿透点击、永不被激活的细线，
+    /// 平时隐藏，被 `pulse_edge_breath` 唤醒才呼吸几秒。
+    ///
+    /// 为什么独立线程：它要有自己的 GetMessage 循环承载 WM_TIMER；
+    /// 也绝不触碰 gpui 主线程，避免在 AppCell 借用期内重入。
+    pub fn spawn_edge_breath() {
+        std::thread::spawn(|| {
+            let class_name: Vec<u16> = "EmptyNotesEdge\0".encode_utf16().collect();
+            let class = WndClassW {
+                style: 0,
+                wnd_proc: edge_wnd_proc,
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: 0,
+                icon: 0,
+                cursor: 0,
+                background: 0,
+                menu_name: std::ptr::null(),
+                class_name: class_name.as_ptr(),
+            };
+            if unsafe { RegisterClassW(&class) } == 0 {
+                eprintln!("[EmptyNotes] 屏幕边缘呼吸线注册失败，退化为无呼吸反馈");
+                return;
+            }
+            let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    width,
+                    EDGE_HEIGHT,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+            };
+            if hwnd == 0 {
+                eprintln!("[EmptyNotes] 屏幕边缘呼吸线创建失败，退化为无呼吸反馈");
+                return;
+            }
+            unsafe {
+                SetTimer(hwnd, 1, EDGE_TICK_MS, 0);
+            }
+            let mut msg: Msg = unsafe { std::mem::zeroed() };
+            loop {
+                if unsafe { GetMessageW(&mut msg, 0, 0, 0) } <= 0 {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// 呼吸一次：让顶边的朱砂细线按呼吸相位亮起 `ms` 毫秒（默认 4 秒）。
+    /// 可从任意线程调用——只写一个原子量，呼吸线程下一拍（≤60ms）就接上。
+    pub fn pulse_edge_breath(ms: u64) {
+        EDGE_UNTIL.store(now_ms() + ms, Ordering::SeqCst);
     }
 
     /// 启动全局热键 ⌥⇧C 监听线程：命中即回调 `on_capture`。
@@ -407,10 +611,9 @@ mod imp {
                     break; // 0 = WM_QUIT，-1 = 错误
                 }
                 if msg.message == WM_HOTKEY {
+                    // 注意：这里**不**把主窗口拉到前台。阅读场景下弹窗会打断阅读；
+                    // 反馈交给屏幕边缘呼吸线（`pulse_edge_breath`），焦点留在原处。
                     on_capture(capture_selection());
-                    // 热键线程刚收到输入事件——此刻调用 SetForegroundWindow
-                    // 才符合 Windows 前台锁规则；主窗口提前就位，呼吸条才好浮现。
-                    activate_our_window();
                 }
             }
         });
@@ -437,7 +640,6 @@ mod imp {
                 }
                 if msg.message == WM_HOTKEY {
                     on_capture(capture_screenshot());
-                    activate_our_window();
                 }
             }
         });
@@ -454,7 +656,11 @@ mod imp {
         None
     }
     pub fn begin_window_drag() {}
-    pub fn activate_our_window() {}
+    pub fn is_our_window_foreground() -> bool {
+        false
+    }
+    pub fn spawn_edge_breath() {}
+    pub fn pulse_edge_breath(_ms: u64) {}
     pub fn read_clipboard_text() -> Option<String> {
         None
     }
@@ -466,6 +672,7 @@ mod imp {
             location: None,
             media: None,
             got_text: false,
+            we_are_foreground: false,
         }
     }
     pub fn read_clipboard_dib() -> Option<Vec<u8>> {
