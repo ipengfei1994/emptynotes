@@ -39,7 +39,6 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::status_bar::StatusBar;
-use gpui_kit::component::tag::{Tag, TagVariant};
 use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::component::{ActiveTheme, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -215,6 +214,8 @@ struct AppState {
     capture_question_state: gpui::Entity<InputState>,
     /// 阅读场景的悬浮捕捉卡窗口（`WindowKind::PopUp`，不抢焦点）。None = 未开。
     strip_window: Option<gpui::WindowHandle<gpui_kit::base::Root>>,
+    /// 待处理三问轮播的当前位置（游戏加载提示式，约 2.4s 换一句）。
+    tip_index: usize,
     /// 自身实体句柄（弱引用），用于方法内部触发重渲染通知。
     entity: Option<gpui::WeakEntity<AppState>>,
 }
@@ -268,6 +269,7 @@ impl AppState {
             feed_state_path,
             capture_question_state,
             strip_window: None,
+            tip_index: 0,
             entity: None,
         };
 
@@ -320,6 +322,29 @@ impl AppState {
                                         }
                                     }
                                 }
+                            }
+                        });
+                    }
+                    // 待处理三问轮播（游戏加载提示式）：约 2.4s 换一句，
+                    // 只在当前卡真的显示着三问时才值得打扰一次渲染。
+                    if ticks % 20 == 0 {
+                        let _ = cx.update_window(wnd, |_, _, cx| {
+                            if let Some(state) = this.upgrade() {
+                                state.update(cx, |state, cx| {
+                                    let pending_visible = state
+                                        .current()
+                                        .map(|c| {
+                                            matches!(
+                                                c.status,
+                                                CardStatus::Inbox | CardStatus::Organizing
+                                            )
+                                        })
+                                        .unwrap_or(false);
+                                    if pending_visible {
+                                        state.tip_index = state.tip_index.wrapping_add(1);
+                                        cx.notify();
+                                    }
+                                });
                             }
                         });
                     }
@@ -1116,7 +1141,11 @@ fn render_full_card(
                                                 card.status,
                                                 CardStatus::Inbox | CardStatus::Organizing
                                             ),
-                                            |this| this.child(render_pending_callout(&card, cx)),
+                                            |this| {
+                                                this.child(render_pending_callout(
+                                                    &card, state, cx,
+                                                ))
+                                            },
                                         ),
                                 ),
                         ),
@@ -2053,52 +2082,71 @@ fn render_toolbar(
         )
 }
 
-/// 「待处理的念头」引导框：临时 / 整理中状态的卡片，正文之后显示三问。
-fn render_pending_callout(card: &Card, cx: &App) -> impl gpui::IntoElement {
+/// 「待处理」提示条：临时 / 整理中的卡片，正文之后显示。
+///
+/// 游戏加载提示式——单行小字轮播三问（约 2.4s 一换，见轮询任务的
+/// `tip_index` 推进），呼吸点轻脉动，纸片质感但轻到几乎不占注意力。
+/// 旧版的大红框三问面板太抢戏，已废。
+fn render_pending_callout(
+    card: &Card,
+    state: &AppState,
+    cx: &App,
+) -> impl gpui::IntoElement {
     let theme = cx.theme();
     let ink = cinnabar(theme);
-    v_flex()
-        .gap_3()
-        .p_4()
-        .rounded(px(4.))
-        .border_l_2()
-        .border_color(ink)
+    const QUESTIONS: [&str; 3] = [
+        "① 它在说什么？",
+        "② 这对我意味着什么？",
+        "③ 它与什么有关？",
+    ];
+    let tip = QUESTIONS[state.tip_index % QUESTIONS.len()];
+    let status_label = if card.status == CardStatus::Inbox {
+        "未编号"
+    } else {
+        "整理中"
+    };
+
+    h_flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(theme.border)
         .bg(theme.muted)
+        // 呼吸点：轻脉动（0.35↔0.6），比捕捉条的弱一档
+        .child(
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(ink)
+                .opacity(if state.breath { 0.6 } else { 0.35 }),
+        )
         .child(
             div()
                 .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ink)
-                .child("待处理的念头"),
+                .child("待处理"),
         )
         .child(
-            v_flex()
-                .gap_1()
-                .font_family(READING_FONT)
-                .text_base()
-                .child("① 它在说什么？")
-                .child("② 这对我意味着什么？")
-                .child("③ 它与什么有关？"),
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(tip),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(status_label),
         )
         .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    Tag::new().with_variant(TagVariant::Secondary).child(if card.status
-                        == CardStatus::Inbox
-                    {
-                        "未编号"
-                    } else {
-                        "整理中"
-                    }),
-                )
-                .child(
-                    Button::new("start-organizing")
-                        .ghost()
-                        .label("开始整理 →")
-                        .on_click(|_, _, _| {}),
-                ),
+            Button::new("start-organizing")
+                .ghost()
+                .label("开始整理 →")
+                .on_click(|_, _, _| {}),
         )
 }
 
