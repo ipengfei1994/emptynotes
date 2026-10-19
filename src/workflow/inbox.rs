@@ -1,9 +1,8 @@
+use crate::card::{Block, Card, CardKind, CardStatus, Provenance};
 use crate::error::AppError;
 use crate::id::NoteId;
-use crate::models::material::{MaterialState, SourceKind};
-use crate::models::zettel::Zettel;
 use crate::storage::json::inbox::JsonInbox;
-use crate::storage::traits::ZettelStorage;
+use crate::storage::traits::CardStorage;
 use crate::workflow::archive::Archive;
 use chrono::Utc;
 use std::fs;
@@ -26,36 +25,31 @@ impl Inbox {
         }
     }
 
-    pub fn create_zettel(&self, id: NoteId, title: String, content: String) -> Result<Zettel, AppError> {
-        let zettel = Zettel {
-            id,
-            title,
-            content,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            links: Vec::new(),
-            source_kind: SourceKind::Manual,
-            source_title: None,
-            source_url: None,
-            excerpt: None,
-            tags: Vec::new(),
-            state: MaterialState::Inbox,
-        };
-        self.storage.save_zettel(&zettel)?;
-        Ok(zettel)
+    /// 创建一张手记态临时卡（菩提晋升的第一步：Capture 算子的产物）。
+    pub fn create_card(
+        &self,
+        id: NoteId,
+        title: String,
+        content: String,
+    ) -> Result<Card, AppError> {
+        let now = Utc::now();
+        let mut card = Card::new(id, CardKind::Fleeting, title, Provenance::manual(now), now);
+        card.status = CardStatus::Inbox;
+        card.blocks.push(Block::text(content));
+        self.storage.save_card(&card)?;
+        Ok(card)
     }
 
-    pub fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
-        self.storage.load_zettel(id)
+    pub fn load_card(&self, id: &str) -> Result<Card, AppError> {
+        self.storage.load_card(id)
     }
 
-    pub fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError> {
-        self.storage.save_zettel(zettel)
+    pub fn save_card(&self, card: &Card) -> Result<(), AppError> {
+        self.storage.save_card(card)
     }
 
-    /// List every zettel currently sitting in the inbox, newest first.
-    /// Used by the desktop GUI to render the capture queue.
-    pub fn list(&self) -> Result<Vec<Zettel>, AppError> {
+    /// 列出收件箱中所有卡，按创建时间倒序（最新在前）。
+    pub fn list(&self) -> Result<Vec<Card>, AppError> {
         let mut items = Vec::new();
         if !Path::new(&self.path).exists() {
             return Ok(items);
@@ -66,45 +60,46 @@ impl Inbox {
             if path.extension().and_then(|e| e.to_str()) != Some("json") {
                 continue;
             }
-            match self.storage.load_zettel(&path.file_stem().unwrap().to_string_lossy()) {
-                Ok(z) => items.push(z),
+            match self
+                .storage
+                .load_card(&path.file_stem().unwrap().to_string_lossy())
+            {
+                Ok(c) => items.push(c),
                 Err(_) => continue,
             }
         }
-        items.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        items.sort_by(|a, b| b.created.cmp(&a.created));
         Ok(items)
     }
 
-    /// Delete a zettel file from the inbox. The inbox must be emptied by processing,
-    /// so this is the other half of archiving.
-    pub fn remove_zettel(&self, id: &str) -> Result<(), AppError> {
+    /// 从收件箱删除一张卡的 JSON 文件（归档即「移走」，收件箱是必须被清空的队列）。
+    pub fn remove_card(&self, id: &str) -> Result<(), AppError> {
         let file_path = Path::new(&self.path).join(format!("{}.json", id));
         fs::remove_file(file_path)?;
         Ok(())
     }
 
-    /// Move a zettel from the inbox to the archive: load -> save -> remove.
-    /// Archiving is a move, not a copy: the inbox is a queue that must drain.
-    pub fn archive_to(&self, archive: &Archive, id: &str) -> Result<Zettel, AppError> {
-        let zettel = self.load_zettel(id).map_err(|e| match e {
+    /// 把一张卡从收件箱移动到归档：load → save → remove（移动而非复制）。
+    pub fn archive_to(&self, archive: &Archive, id: &str) -> Result<Card, AppError> {
+        let card = self.load_card(id).map_err(|e| match e {
             AppError::Io(err) if err.kind() == io::ErrorKind::NotFound => AppError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Note with ID {} not found in inbox", id),
+                format!("Card with ID {} not found in inbox", id),
             )),
             _ => e,
         })?;
-        archive.archive_zettel(zettel.clone())?;
-        self.remove_zettel(id)?;
-        Ok(zettel)
+        archive.archive_card(card.clone())?;
+        self.remove_card(id)?;
+        Ok(card)
     }
 }
 
-impl ZettelStorage for Inbox {
-    fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError> {
-        self.storage.save_zettel(zettel)
+impl CardStorage for Inbox {
+    fn save_card(&self, card: &Card) -> Result<(), AppError> {
+        self.storage.save_card(card)
     }
 
-    fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
-        self.storage.load_zettel(id)
+    fn load_card(&self, id: &str) -> Result<Card, AppError> {
+        self.storage.load_card(id)
     }
 }

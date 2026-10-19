@@ -1,13 +1,10 @@
+use crate::card::Card;
 use crate::error::AppError;
-use crate::models::zettel::Zettel;
-use crate::models::reference::Reference;
 
-pub trait ZettelStorage {
-    fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError>;
-    fn load_zettel(&self, id: &str) -> Result<Zettel, AppError>;
-}
-
-pub trait ReferenceStorage {
-    fn save_reference(&self, reference: &Reference) -> Result<(), AppError>;
-    fn load_reference(&self, url: &str) -> Result<Reference, AppError>;
+/// 卡片存储契约：任何「落库」介质（收件箱 / 归档）都实现它。
+///
+/// 取代旧 `ZettelStorage`——`Card` 是全仓库唯一根模型（迁移第二步，PRD §7）。
+pub trait CardStorage {
+    fn save_card(&self, card: &Card) -> Result<(), AppError>;
+    fn load_card(&self, id: &str) -> Result<Card, AppError>;
 }

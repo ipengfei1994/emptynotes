@@ -1,6 +1,6 @@
+use crate::card::Card;
 use crate::error::AppError;
-use crate::models::zettel::Zettel;
-use crate::storage::traits::ZettelStorage;
+use crate::storage::traits::CardStorage;
 use std::fs::File;
 use std::path::Path;
 
@@ -16,18 +16,18 @@ impl JsonArchive {
     }
 }
 
-impl ZettelStorage for JsonArchive {
-    fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError> {
-        let file_path = Path::new(&self.path).join(format!("{}.json", zettel.id));
+impl CardStorage for JsonArchive {
+    fn save_card(&self, card: &Card) -> Result<(), AppError> {
+        let file_path = Path::new(&self.path).join(format!("{}.json", card.id));
         let file = File::create(file_path)?;
-        serde_json::to_writer_pretty(file, zettel)?;
+        serde_json::to_writer_pretty(file, card)?;
         Ok(())
     }
 
-    fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
+    fn load_card(&self, id: &str) -> Result<Card, AppError> {
         let file_path = Path::new(&self.path).join(format!("{}.json", id));
         let file = File::open(file_path)?;
-        let zettel = serde_json::from_reader(file)?;
-        Ok(zettel)
+        let card = serde_json::from_reader(file)?;
+        Ok(card)
     }
 }

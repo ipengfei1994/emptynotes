@@ -13,31 +13,38 @@ pub fn run(args: CliArgs) -> Result<(), AppError> {
         Commands::Create { id_type } => {
             let inbox = Inbox::new(&args.inbox_path);
             let title = read_input("Title: ");
-            let title = if title.is_empty() { "Untitled".to_string() } else { title };
+            let title = if title.is_empty() {
+                "Untitled".to_string()
+            } else {
+                title
+            };
             let content = read_input("Content: ");
             let id = match id_type {
                 crate::cli::parser::IdType::Timestamp => {
                     NoteId::Timestamp(crate::id::timestamp::generate_timestamp_id())
                 }
-                crate::cli::parser::IdType::Uuid => NoteId::Uuid(crate::id::uuid::generate_uuid_id()),
+                crate::cli::parser::IdType::Uuid => {
+                    NoteId::Uuid(crate::id::uuid::generate_uuid_id())
+                }
                 crate::cli::parser::IdType::Luhmann => {
                     NoteId::Luhmann(crate::id::luhmann::generate_luhmann_id(None))
                 }
             };
-            let zettel = inbox.create_zettel(id, title, content)?;
-            println!("Created note: {} [{}]", zettel.title, zettel.id);
+            let card = inbox.create_card(id, title, content)?;
+            println!("Created card: {} [{}]", card.title, card.id);
             Ok(())
         }
         Commands::Archive { id } => {
             let inbox = Inbox::new(&args.inbox_path);
             let archive = Archive::new(&args.archive_path);
             inbox.archive_to(&archive, &id)?;
-            println!("Archived note with ID: {}", id);
+            println!("Archived card with ID: {}", id);
             Ok(())
         }
         Commands::Export { id } => {
-            let exported = export::export_zettel(&id, &args.inbox_path, &args.archive_path, &args.export_path)?;
-            println!("Exported note: {}", exported);
+            let exported =
+                export::export_card(&id, &args.inbox_path, &args.archive_path, &args.export_path)?;
+            println!("Exported card: {}", exported);
             Ok(())
         }
         Commands::List { source } => {
@@ -52,7 +59,7 @@ pub fn run(args: CliArgs) -> Result<(), AppError> {
                 )));
             };
 
-            println!("Listing notes in {}:", source);
+            println!("Listing cards in {}:", source);
             let entries = fs::read_dir(path)?;
             for entry in entries {
                 let entry = entry?;

@@ -1,7 +1,7 @@
+use crate::card::Card;
 use crate::error::AppError;
-use crate::models::zettel::Zettel;
 use crate::storage::json::archive::JsonArchive;
-use crate::storage::traits::ZettelStorage;
+use crate::storage::traits::CardStorage;
 use std::fs;
 
 pub struct Archive {
@@ -18,22 +18,22 @@ impl Archive {
         }
     }
 
-    pub fn archive_zettel(&self, zettel: Zettel) -> Result<(), AppError> {
-        self.storage.save_zettel(&zettel)?;
+    pub fn archive_card(&self, card: Card) -> Result<(), AppError> {
+        self.storage.save_card(&card)?;
         Ok(())
     }
 
-    pub fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
-        self.storage.load_zettel(id)
+    pub fn load_card(&self, id: &str) -> Result<Card, AppError> {
+        self.storage.load_card(id)
     }
 }
 
-impl ZettelStorage for Archive {
-    fn save_zettel(&self, zettel: &Zettel) -> Result<(), AppError> {
-        self.storage.save_zettel(zettel)
+impl CardStorage for Archive {
+    fn save_card(&self, card: &Card) -> Result<(), AppError> {
+        self.storage.save_card(card)
     }
 
-    fn load_zettel(&self, id: &str) -> Result<Zettel, AppError> {
-        self.storage.load_zettel(id)
+    fn load_card(&self, id: &str) -> Result<Card, AppError> {
+        self.storage.load_card(id)
     }
 }
