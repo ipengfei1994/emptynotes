@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, Stateful, TitlebarOptions, Window, App,
+    point, size, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, Render, Stateful, TitlebarOptions, Window, WindowBounds, WindowKind,
 };
 use gpui_kit::*;
 use gpui_kit::base::Disableable;
@@ -70,6 +70,8 @@ const FEED_COUNT: usize = 3;
 const EDGE_BREATH_MS: u64 = 4000;
 /// 按了热键但没选中内容时的轻呼吸时长（ms）——只示意「听到了」，不造空卡。
 const EDGE_BREATH_EMPTY_MS: u64 = 1200;
+/// 悬浮捕捉卡无人理会的自动存盘时限（秒）：不处理也能存下来，绝不丢字。
+const STRIP_AUTOSAVE_SECS: i64 = 15;
 
 /// 呼吸线吸入条的草稿：一次 ⌥⇧C / ⌥⇧X 捕捉的成果，待在条里确认。
 ///
@@ -150,6 +152,8 @@ struct AppState {
     feed_state_path: PathBuf,
     /// 「加一句我的问题（可选）」输入框状态。
     capture_question_state: gpui::Entity<InputState>,
+    /// 阅读场景的悬浮捕捉卡窗口（`WindowKind::PopUp`，不抢焦点）。None = 未开。
+    strip_window: Option<gpui::WindowHandle<CaptureCardView>>,
     /// 自身实体句柄（弱引用），用于方法内部触发重渲染通知。
     entity: Option<gpui::WeakEntity<AppState>>,
 }
@@ -202,6 +206,7 @@ impl AppState {
             feed_state,
             feed_state_path,
             capture_question_state,
+            strip_window: None,
             entity: None,
         };
 
@@ -240,12 +245,32 @@ impl AppState {
                             }
                         });
                     }
-                    // 呼吸线动画：捕捉条显示时每 ~720ms 翻转一次相位。
+                    // 呼吸线动画 + 悬浮捕捉卡超时自动存盘。
                     if ticks % 6 == 0 {
-                        let _ = cx.update_window(wnd, |_, _, cx| {
+                        let _ = cx.update_window(wnd, |_, window, cx| {
                             if let Some(state) = this.upgrade() {
                                 state.update(cx, |state, cx| {
-                                    if state.capture.is_some() {
+                                    // 悬浮卡开了 15 秒还没确认 → 自动存为菩提 + 轻呼吸示意。
+                                    let expired = state.strip_window.is_some()
+                                        && state
+                                            .capture
+                                            .as_ref()
+                                            .map(|d| {
+                                                d.captured_at
+                                                    + chrono::Duration::seconds(
+                                                        STRIP_AUTOSAVE_SECS,
+                                                    )
+                                                    < Utc::now()
+                                            })
+                                            .unwrap_or(false);
+                                    if expired {
+                                        state.confirm_capture(false, window, cx);
+                                        if let Some(h) = state.strip_window.take() {
+                                            h.update(cx, |_, w, _| w.remove_window()).ok();
+                                        }
+                                        platform::pulse_edge_breath(EDGE_BREATH_MS);
+                                        cx.notify();
+                                    } else if state.capture.is_some() {
                                         state.breath = !state.breath;
                                         cx.notify();
                                     }
@@ -363,42 +388,79 @@ impl AppState {
             .collect()
     }
 
-    /// 收到一次捕捉：按「前台是谁」分两条路。
+    /// 收到一次捕捉：阅读场景开独立悬浮捕捉卡（不抢焦点、不弹主界面）。
     ///
-    /// - **前台就是我们**（用户在应用里）：弹呼吸条纸条，请他补一句自己的话。
-    /// - **前台是别的 App（阅读场景）**：**不弹主界面**（会打断阅读）——直接
-    ///   静默吸气落盘为菩提，只在屏幕顶边呼吸一下作答，焦点原封不动。
+    /// - 没捕到内容（没选中文字也没图）→ 不开卡，只轻呼吸一下示意「听到了」。
+    /// - 捕到内容 → `WindowKind::PopUp` + `focus:false` 的小窗浮在右下角：
+    ///   引文 / 出处 / 我的问题 / 存为菩提·挂到当前卡都在里面；
+    ///   用户不点它就不激活，阅读照常；15 秒不理会则自动存为菩提（绝不丢字）。
+    /// - 前台本来就是 EmptyNotes → 不另开窗，纸条仍走主窗口内的 overlay。
     fn open_capture(
         &mut self,
         draft: CaptureDraft,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        self.capture = Some(draft);
-        let in_app = self
-            .capture
-            .as_ref()
-            .map(|d| d.we_are_foreground)
-            .unwrap_or(false);
-        if in_app {
-            // 纸条浮出，请他补一句自己的话。
+        // 上一张还没确认的悬浮卡：关掉，换新的。
+        if let Some(old) = self.strip_window.take() {
+            old.update(cx, |_, w, _| w.remove_window()).ok();
+        }
+
+        let has_content = draft.got_text || draft.media_dib.is_some();
+        if !has_content {
+            platform::pulse_edge_breath(EDGE_BREATH_EMPTY_MS);
             cx.notify();
             return;
         }
-        // 阅读场景：静默吸气。捕到东西就落盘为菩提，并呼吸作答；
-        // 没捕到（没选中内容）也轻轻呼吸一下示意「听到了」，但不造空卡。
-        let has_content = self
-            .capture
-            .as_ref()
-            .map(|d| d.got_text || d.media_dib.is_some())
-            .unwrap_or(false);
-        if has_content {
-            self.confirm_capture(false, window, cx);
-            platform::pulse_edge_breath(EDGE_BREATH_MS);
-        } else {
-            self.capture = None;
-            platform::pulse_edge_breath(EDGE_BREATH_EMPTY_MS);
+
+        if draft.we_are_foreground {
+            // 用户就在应用里：走主窗口 overlay，不另开窗。
+            self.capture = Some(draft);
+            cx.notify();
+            return;
         }
+
+        // 右下角（主显示器，任务栏上方留 80px）。
+        let card_size = size(px(620.), px(300.));
+        let origin = cx
+            .displays()
+            .first()
+            .map(|d| d.bounds())
+            .map(|b| {
+                point(
+                    b.origin.x + b.size.width - card_size.width - px(24.),
+                    b.origin.y + b.size.height - card_size.height - px(80.),
+                )
+            })
+            .unwrap_or_else(|| point(px(100.), px(100.)));
+
+        let state_entity = cx.entity();
+        self.capture = Some(draft);
+        self.strip_window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin,
+                        size: card_size,
+                    })),
+                    titlebar: None, // 无边框：捕捉卡自己就是全部 chrome
+                    focus: false,   // 不抢焦点——阅读照常
+                    kind: WindowKind::PopUp, // 置顶 + 不进任务栏
+                    is_resizable: false,
+                    is_minimizable: false,
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        // 悬浮卡内的呼吸动画要跟着 AppState 的相位走。
+                        cx.observe(&state_entity, |_, _, cx| cx.notify()).detach();
+                        CaptureCardView {
+                            state: state_entity.clone(),
+                        }
+                    })
+                },
+            )
+            .ok();
         cx.notify();
     }
 
@@ -891,13 +953,66 @@ impl gpui::Render for RootView {
                             .child(render_toolbar(&state, &state_entity, cx)),
                     ),
             )
-            // 呼吸线吸入条：⌥⇧C / ⌥⇧X 捕到内容时，桌面压暗，纸条浮现
+            // 呼吸线吸入条：仅当用户就在应用里按热键时（阅读场景走独立悬浮卡）
             .when_some(state.capture.as_ref(), |this, draft| {
-                this.child(render_capture_strip(draft, &state, &state_entity, cx))
+                this.when(draft.we_are_foreground, |this| {
+                    this.child(render_capture_strip(draft, &state, &state_entity, cx))
+                })
             })
             // 出手回链选择器：覆盖在当前卡之上
             .when(state.connect.is_some(), |this| {
                 this.child(render_connect_picker(&state, &state_entity, cx))
+            })
+    }
+}
+
+/// 悬浮捕捉卡（阅读场景）：独立小窗的根视图。
+///
+/// 窗口属性由 `open_capture` 决定——`WindowKind::PopUp`（置顶、不进任务栏）+
+/// `focus: false`（创建不激活）。用户点进输入框才会激活窗口打字；
+/// 点按钮 / Esc 走 AppState 的确认/取消，并顺手 `window.remove_window()` 自关。
+struct CaptureCardView {
+    state: gpui::Entity<AppState>,
+}
+
+impl Render for CaptureCardView {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let state = self.state.read(cx);
+        let state_entity = self.state.clone();
+        let theme = cx.theme();
+
+        // Esc = 取消捕捉（与主窗口语义一致）。
+        let esc_entity = state_entity.clone();
+        v_flex()
+            .size_full()
+            .bg(theme.muted) // 书桌衬底，与主界面同一语法
+            .p(px(2.))
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "Escape" {
+                    esc_entity.update(cx, |s, cx| {
+                        s.cancel_capture(window, cx);
+                        s.strip_window = None;
+                        cx.notify();
+                    });
+                    window.remove_window();
+                }
+            })
+            .when_some(state.capture.as_ref(), |this, draft| {
+                this.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .child(
+                            capture_card_content(draft, &state, &state_entity, cx, true)
+                                .w_full()
+                                .shadow_md(),
+                        ),
+                )
             })
     }
 }
@@ -1015,6 +1130,29 @@ fn render_capture_strip(
     state_entity: &gpui::Entity<AppState>,
     cx: &App,
 ) -> impl gpui::IntoElement {
+    div()
+        .absolute()
+        .size_full()
+        .bg(gpui::black().opacity(0.35)) // 桌面压暗，突出纸条
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(capture_card_content(draft, state, state_entity, cx, false))
+}
+
+/// 捕捉卡内容（纸条本体）。
+///
+/// 两处复用：
+/// - 主窗口内的 overlay（`floating = false`，桌面压暗衬托）；
+/// - 阅读场景的独立悬浮小窗（`floating = true`，`WindowKind::PopUp` + 不抢焦点，
+///   点「存为菩提 / 挂到 / 取消」后顺手把悬浮窗关掉）。
+fn capture_card_content(
+    draft: &CaptureDraft,
+    state: &AppState,
+    state_entity: &gpui::Entity<AppState>,
+    cx: &App,
+    floating: bool,
+) -> Div {
     let theme = cx.theme();
     let ink = cinnabar(theme);
     let entity_save = state_entity.clone();
@@ -1036,15 +1174,7 @@ fn render_capture_strip(
         provenance_parts.push("含出处坐标".to_string());
     }
 
-    div()
-        .absolute()
-        .size_full()
-        .bg(gpui::black().opacity(0.35)) // 桌面压暗，突出纸条
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(
-            v_flex()
+    v_flex()
                 .w_full()
                 .max_w(px(560.))
                 .mx_6()
@@ -1093,8 +1223,12 @@ fn render_capture_strip(
                                 .on_click(move |_, window, cx| {
                                     entity_cancel.update(cx, |s, cx| {
                                         s.cancel_capture(window, cx);
+                                        s.strip_window = None;
                                         cx.notify();
                                     });
+                                    if floating {
+                                        window.remove_window();
+                                    }
                                 }),
                         ),
                 )
@@ -1163,8 +1297,12 @@ fn render_capture_strip(
                                 .on_click(move |_, window, cx| {
                                     entity_save.update(cx, |s, cx| {
                                         s.confirm_capture(false, window, cx);
+                                        s.strip_window = None;
                                         cx.notify();
                                     });
+                                    if floating {
+                                        window.remove_window();
+                                    }
                                 }),
                         )
                         .child(
@@ -1176,12 +1314,15 @@ fn render_capture_strip(
                                 .on_click(move |_, window, cx| {
                                     entity_attach.update(cx, |s, cx| {
                                         s.confirm_capture(true, window, cx);
+                                        s.strip_window = None;
                                         cx.notify();
                                     });
+                                    if floating {
+                                        window.remove_window();
+                                    }
                                 }),
                         ),
-                ),
-        )
+                )
 }
 
 /// （F4）登记册视图：关键词稀疏索引，每词至多挂几条卡号；点卡号跳卡。
