@@ -18,6 +18,8 @@ pub enum SourceKind {
     ImageOcr,
     /// PDF 标注。
     PdfAnnotation,
+    /// 任意界面选中即捕（全局热键 ⌥⇧C 的成果，F3 捕捉层）。
+    Selection,
 }
 
 impl SourceKind {
@@ -29,6 +31,7 @@ impl SourceKind {
             SourceKind::VoiceTranscript => "语音转写",
             SourceKind::ImageOcr => "图片识别",
             SourceKind::PdfAnnotation => "PDF标注",
+            SourceKind::Selection => "选中即捕",
         }
     }
 }

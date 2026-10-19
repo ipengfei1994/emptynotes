@@ -1,0 +1,309 @@
+//! 平台能力（Windows：纯 Win32 FFI，零新依赖；其他平台：空实现桩）。
+//!
+//! 为什么需要这层——gpui 0.2.2 在 Windows 上的两个缺口（2026-10-19 源码级确认）：
+//! 1. **窗口拖拽**：`PlatformWindow::start_window_move` 的 trait 默认体是空函数，
+//!    Windows 平台未覆写——自定义标题栏的拖拽必须自己发
+//!    `ReleaseCapture + SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)`。
+//! 2. **全局热键**：gpui 无全局热键 API——捕捉层（⌥⇧C）用 `RegisterHotKey`
+//!    （hWnd=NULL，走线程消息队列）+ 独立线程消息循环实现；命中后模拟 Ctrl+C
+//!    复制前台选区、读剪贴板与前台窗口标题，交给 UI 层。
+//!
+//! 本模块只做「平台事实的搬运」，不含产品语义——语义（菩提 / 呼吸线）在 main.rs。
+
+use std::sync::OnceLock;
+
+/// 一次全局热键捕捉的成果：选中的文字 + 出处线索。
+#[derive(Debug, Clone)]
+pub struct CapturedText {
+    /// 选中的文字（剪贴板内容）。
+    pub text: String,
+    /// 前台 App 名（进程 exe 去扩展名，如 "chrome"）。
+    pub app: Option<String>,
+    /// 前台窗口标题。
+    pub window_title: Option<String>,
+    /// 是否捕到了新文字（与捕前剪贴板不同）。
+    pub got_text: bool,
+}
+
+// ──────────────────────────────────────────────────────────── Windows 实现
+
+#[cfg(windows)]
+mod imp {
+    use super::{CapturedText, OnceLock};
+    use std::time::Duration;
+
+    // ---- 常量 ----
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const WM_HOTKEY: u32 = 0x0312;
+    const HTCAPTION: usize = 2;
+    const SW_RESTORE: i32 = 9;
+    const CF_UNICODETEXT: u32 = 13;
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_SHIFT: u32 = 0x0004;
+    const VK_CONTROL: u8 = 0x11;
+    const VK_C: u8 = 0x43;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: isize,
+        message: u32,
+        _pad1: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        _pad2: u32,
+        pt: [i32; 2],
+    }
+
+    unsafe extern "system" {
+        fn EnumWindows(
+            callback: Option<unsafe extern "system" fn(isize, isize) -> i32>,
+            lparam: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn GetWindowTextW(hwnd: isize, buf: *mut u16, max: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetCurrentProcessId() -> u32;
+        fn ReleaseCapture() -> i32;
+        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+        fn GetForegroundWindow() -> isize;
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+        fn QueryFullProcessImageNameW(
+            process: isize,
+            flags: u32,
+            name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+        fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
+        fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
+        fn OpenClipboard(hwnd: isize) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> isize;
+        fn GlobalLock(handle: isize) -> *const u16;
+        fn GlobalUnlock(handle: isize) -> i32;
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
+    }
+
+    static OUR_HWND: OnceLock<Option<isize>> = OnceLock::new();
+
+    /// 找到本进程的主窗口 HWND（按进程 ID + 窗口标题含「无相笔记」匹配，命中即缓存）。
+    pub fn our_hwnd() -> Option<isize> {
+        *OUR_HWND.get_or_init(|| {
+            let mut found: Option<isize> = None;
+            unsafe extern "system" fn probe(hwnd: isize, ctx: isize) -> i32 {
+                unsafe {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                    if pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 {
+                        let mut buf = [0u16; 256];
+                        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256);
+                        if n > 0 {
+                            let title = String::from_utf16_lossy(&buf[..n as usize]);
+                            if title.contains("无相笔记") {
+                                *(ctx as *mut Option<isize>) = Some(hwnd);
+                                return 0; // 停止枚举
+                            }
+                        }
+                    }
+                }
+                1 // 继续枚举
+            }
+            unsafe { EnumWindows(Some(probe), &mut found as *mut Option<isize> as isize) };
+            found
+        })
+    }
+
+    /// 发起窗口拖拽：释放鼠标捕获后发送 WM_NCLBUTTONDOWN(HTCAPTION)，
+    /// 让 DefWindowProc 进入系统模态移动循环（最大化窗口拖动=还原，原生行为）。
+    pub fn begin_window_drag() {
+        if let Some(hwnd) = our_hwnd() {
+            unsafe {
+                ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            }
+        }
+    }
+
+    /// 把主窗口带到前台（捕捉条要从其他应用手里拿回焦点）。
+    pub fn activate_our_window() {
+        if let Some(hwnd) = our_hwnd() {
+            unsafe {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    /// 读系统剪贴板文本（CF_UNICODETEXT）。
+    pub fn read_clipboard_text() -> Option<String> {
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            let text = if handle == 0 {
+                None
+            } else {
+                let ptr = GlobalLock(handle);
+                if ptr.is_null() {
+                    None
+                } else {
+                    let mut len = 0usize;
+                    while *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                    GlobalUnlock(handle);
+                    Some(s)
+                }
+            };
+            CloseClipboard();
+            text
+        }
+    }
+
+    /// 前台窗口信息：(App 名, 窗口标题)。
+    pub fn foreground_window() -> (Option<String>, Option<String>) {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd == 0 {
+                return (None, None);
+            }
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 512);
+            let title = if n > 0 {
+                Some(String::from_utf16_lossy(&buf[..n as usize]))
+            } else {
+                None
+            };
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            (process_name(pid), title)
+        }
+    }
+
+    fn process_name(pid: u32) -> Option<String> {
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 {
+                return None;
+            }
+            let mut buf = [0u16; 512];
+            let mut size = 512u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 {
+                return None;
+            }
+            let path = String::from_utf16_lossy(&buf[..size as usize]);
+            let name = path
+                .rsplit('\\')
+                .next()
+                .unwrap_or(&path)
+                .trim_end_matches(".exe");
+            Some(name.to_string())
+        }
+    }
+
+    /// 模拟一次 Ctrl+C（keybd_event，旧 API 但零结构体风险）。
+    fn send_copy() {
+        unsafe {
+            keybd_event(VK_CONTROL, 0, 0, 0);
+            std::thread::sleep(Duration::from_millis(15));
+            keybd_event(VK_C, 0, 0, 0);
+            std::thread::sleep(Duration::from_millis(15));
+            keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0);
+            std::thread::sleep(Duration::from_millis(15));
+            keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0);
+        }
+    }
+
+    /// 完整捕捉流程：先记前台窗口 → Ctrl+C → 等剪贴板 → 对比捕前内容。
+    /// 与捕前相同（没选中新东西）则 `got_text = false`。
+    pub fn capture_selection() -> CapturedText {
+        let (app, window_title) = foreground_window();
+        let before = read_clipboard_text();
+        send_copy();
+        std::thread::sleep(Duration::from_millis(160));
+        let after = read_clipboard_text().unwrap_or_default();
+        let changed = after != before.unwrap_or_default();
+        let got_text = changed && !after.trim().is_empty();
+        CapturedText {
+            text: after,
+            app,
+            window_title,
+            got_text,
+        }
+    }
+
+    /// 启动全局热键 ⌥⇧C 监听线程：命中即回调 `on_capture`。
+    ///
+    /// hWnd=NULL 的 RegisterHotKey 把 WM_HOTKEY 送进本线程消息队列；
+    /// 独立线程常驻 GetMessage 循环，不占用 gpui 主线程。
+    pub fn spawn_capture_hotkey<F>(mut on_capture: F)
+    where
+        F: FnMut(CapturedText) + Send + 'static,
+    {
+        std::thread::spawn(move || {
+            let ok = unsafe {
+                RegisterHotKey(0, 0, MOD_ALT | MOD_SHIFT, VK_C as u32)
+            };
+            if ok == 0 {
+                eprintln!("[EmptyNotes] 全局热键 ⌥⇧C 注册失败（可能被占用）");
+                return;
+            }
+            eprintln!("[EmptyNotes] 全局热键 ⌥⇧C 已就绪：任意界面选中文字后按下即可捕捉");
+            let mut msg: Msg = unsafe { std::mem::zeroed() };
+            loop {
+                let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+                if ret <= 0 {
+                    break; // 0 = WM_QUIT，-1 = 错误
+                }
+                if msg.message == WM_HOTKEY {
+                    on_capture(capture_selection());
+                    // 热键线程刚收到输入事件——此刻调用 SetForegroundWindow
+                    // 才符合 Windows 前台锁规则；主窗口提前就位，呼吸条才好浮现。
+                    activate_our_window();
+                }
+            }
+        });
+    }
+}
+
+// ──────────────────────────────────────────────────────────── 非 Windows 桩
+
+#[cfg(not(windows))]
+mod imp {
+    use super::CapturedText;
+
+    pub fn our_hwnd() -> Option<isize> {
+        None
+    }
+    pub fn begin_window_drag() {}
+    pub fn activate_our_window() {}
+    pub fn read_clipboard_text() -> Option<String> {
+        None
+    }
+    pub fn capture_selection() -> CapturedText {
+        CapturedText {
+            text: String::new(),
+            app: None,
+            window_title: None,
+            got_text: false,
+        }
+    }
+    pub fn spawn_capture_hotkey<F>(_on_capture: F)
+    where
+        F: FnMut(CapturedText) + Send + 'static,
+    {
+    }
+}
+
+// ──────────────────────────────────────────────────────────── 统一出口
+
+pub use imp::*;
