@@ -121,6 +121,64 @@ enum ViewMode {
     Feed,
 }
 
+/// 收到一次捕捉后要做的事。**开窗动作一律在 AppState 更新之外执行**（见
+/// `AppState::receive_capture` 的说明：`open_window` 会同步 draw 新窗口）。
+enum CaptureAction {
+    /// 关掉这张旧的悬浮捕捉卡（可能为 None）。
+    Close(Option<gpui::WindowHandle<CaptureCardView>>),
+    /// 关掉旧的（若有），再开一张新的悬浮捕捉卡。
+    OpenCard {
+        close_old: Option<gpui::WindowHandle<CaptureCardView>>,
+    },
+}
+
+/// 开一张悬浮捕捉卡：右下角（主显示器、任务栏上方）。
+///
+/// 必须在 AppState 的 `update` 之外调用——`open_window` 会同步渲染新窗口，
+/// 而新窗口的 render 要读 AppState。
+fn open_capture_card(
+    state_entity: &gpui::Entity<AppState>,
+    cx: &mut App,
+) -> Option<gpui::WindowHandle<CaptureCardView>> {
+    let card_size = size(px(620.), px(300.));
+    let origin = cx
+        .displays()
+        .first()
+        .map(|d| d.bounds())
+        .map(|b| {
+            point(
+                b.origin.x + b.size.width - card_size.width - px(24.),
+                b.origin.y + b.size.height - card_size.height - px(80.),
+            )
+        })
+        .unwrap_or_else(|| point(px(100.), px(100.)));
+    let entity = state_entity.clone();
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: card_size,
+            })),
+            titlebar: None, // 无边框：捕捉卡自己就是全部 chrome
+            focus: false,   // 不抢焦点——阅读照常
+            kind: WindowKind::PopUp, // 置顶 + 不进任务栏
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        },
+        |_, cx| {
+            cx.new(|cx| {
+                // 悬浮卡内的呼吸动画要跟着 AppState 的相位走。
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                CaptureCardView {
+                    state: entity.clone(),
+                }
+            })
+        },
+    )
+    .ok()
+}
+
 /// 出手回链选择器状态：打开时持有筛选输入框状态。
 struct ConnectPicker {}
 
@@ -237,11 +295,28 @@ impl AppState {
                     ticks = ticks.wrapping_add(1);
                     let draft = signal.lock().unwrap().take();
                     if let Some(draft) = draft {
-                        let _ = cx.update_window(wnd, |_, window, cx| {
+                        let _ = cx.update_window(wnd, |_, _window, cx| {
                             if let Some(state) = this.upgrade() {
-                                state.update(cx, |state, cx| {
-                                    state.open_capture(draft, window, cx);
+                                // ① 只更新状态，拿意图（开窗不能在 update 内做）。
+                                let action = state.update(cx, |s, cx| {
+                                    s.receive_capture(draft, cx)
                                 });
+                                // ② 在实体更新之外关旧窗 / 开新窗。
+                                match action {
+                                    CaptureAction::Close(old) => {
+                                        if let Some(h) = old {
+                                            h.update(cx, |_, w, _| w.remove_window()).ok();
+                                        }
+                                    }
+                                    CaptureAction::OpenCard { close_old } => {
+                                        if let Some(h) = close_old {
+                                            h.update(cx, |_, w, _| w.remove_window()).ok();
+                                        }
+                                        if let Some(h) = open_capture_card(&state, cx) {
+                                            state.update(cx, |s, _| s.strip_window = Some(h));
+                                        }
+                                    }
+                                }
                             }
                         });
                     }
@@ -249,8 +324,8 @@ impl AppState {
                     if ticks % 6 == 0 {
                         let _ = cx.update_window(wnd, |_, window, cx| {
                             if let Some(state) = this.upgrade() {
-                                state.update(cx, |state, cx| {
-                                    // 悬浮卡开了 15 秒还没确认 → 自动存为菩提 + 轻呼吸示意。
+                                // ① 状态侧：判定超时、落盘，交回待关句柄。
+                                let to_close = state.update(cx, |state, cx| {
                                     let expired = state.strip_window.is_some()
                                         && state
                                             .capture
@@ -264,17 +339,24 @@ impl AppState {
                                             })
                                             .unwrap_or(false);
                                     if expired {
+                                        // 悬浮卡开了 15 秒还没确认 → 自动存为菩提。
                                         state.confirm_capture(false, window, cx);
-                                        if let Some(h) = state.strip_window.take() {
-                                            h.update(cx, |_, w, _| w.remove_window()).ok();
+                                        let handle = state.strip_window.take();
+                                        cx.notify();
+                                        Some(handle)
+                                    } else {
+                                        if state.capture.is_some() {
+                                            state.breath = !state.breath;
+                                            cx.notify();
                                         }
-                                        platform::pulse_edge_breath(EDGE_BREATH_MS);
-                                        cx.notify();
-                                    } else if state.capture.is_some() {
-                                        state.breath = !state.breath;
-                                        cx.notify();
+                                        None
                                     }
                                 });
+                                // ② 关窗与呼吸提示：实体更新之外。
+                                if let Some(handle) = to_close.flatten() {
+                                    handle.update(cx, |_, w, _| w.remove_window()).ok();
+                                    platform::pulse_edge_breath(EDGE_BREATH_MS);
+                                }
                             }
                         });
                     }
@@ -388,81 +470,42 @@ impl AppState {
             .collect()
     }
 
-    /// 收到一次捕捉：阅读场景开独立悬浮捕捉卡（不抢焦点、不弹主界面）。
+    /// 收到一次捕捉：**只更新状态**，返回「接下来要做什么」的意图交给调用方执行。
     ///
-    /// - 没捕到内容（没选中文字也没图）→ 不开卡，只轻呼吸一下示意「听到了」。
-    /// - 捕到内容 → `WindowKind::PopUp` + `focus:false` 的小窗浮在右下角：
-    ///   引文 / 出处 / 我的问题 / 存为菩提·挂到当前卡都在里面；
-    ///   用户不点它就不激活，阅读照常；15 秒不理会则自动存为菩提（绝不丢字）。
-    /// - 前台本来就是 EmptyNotes → 不另开窗，纸条仍走主窗口内的 overlay。
-    fn open_capture(
+    /// 为什么开窗不在这里做——`App::open_window` 内部会同步 `window.draw()`
+    /// （gpui 源码 app.rs:1520，为避免 DispatchTree 空节点崩溃而必须首帧即绘）；
+    /// 此时 `CaptureCardView::render` 要 `read` AppState，而 AppState 正被
+    /// `update` 租赁中 → `cannot read … while it is already being updated` panic。
+    /// 所以开窗一律由调用方在实体更新之外执行。
+    fn receive_capture(
         &mut self,
         draft: CaptureDraft,
-        _window: &mut Window,
         cx: &mut gpui::Context<Self>,
-    ) {
-        // 上一张还没确认的悬浮卡：关掉，换新的。
-        if let Some(old) = self.strip_window.take() {
-            old.update(cx, |_, w, _| w.remove_window()).ok();
-        }
+    ) -> CaptureAction {
+        let close_old = self.strip_window.take();
 
         let has_content = draft.got_text || draft.media_dib.is_some();
         if !has_content {
+            // 没选中内容：不开卡，只轻呼吸一下示意「听到了」。
             platform::pulse_edge_breath(EDGE_BREATH_EMPTY_MS);
             cx.notify();
-            return;
+            return CaptureAction::Close(close_old);
         }
-
-        if draft.we_are_foreground {
-            // 用户就在应用里：走主窗口 overlay，不另开窗。
-            self.capture = Some(draft);
-            cx.notify();
-            return;
-        }
-
-        // 右下角（主显示器，任务栏上方留 80px）。
-        let card_size = size(px(620.), px(300.));
-        let origin = cx
-            .displays()
-            .first()
-            .map(|d| d.bounds())
-            .map(|b| {
-                point(
-                    b.origin.x + b.size.width - card_size.width - px(24.),
-                    b.origin.y + b.size.height - card_size.height - px(80.),
-                )
-            })
-            .unwrap_or_else(|| point(px(100.), px(100.)));
-
-        let state_entity = cx.entity();
         self.capture = Some(draft);
-        self.strip_window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin,
-                        size: card_size,
-                    })),
-                    titlebar: None, // 无边框：捕捉卡自己就是全部 chrome
-                    focus: false,   // 不抢焦点——阅读照常
-                    kind: WindowKind::PopUp, // 置顶 + 不进任务栏
-                    is_resizable: false,
-                    is_minimizable: false,
-                    ..Default::default()
-                },
-                |_, cx| {
-                    cx.new(|cx| {
-                        // 悬浮卡内的呼吸动画要跟着 AppState 的相位走。
-                        cx.observe(&state_entity, |_, _, cx| cx.notify()).detach();
-                        CaptureCardView {
-                            state: state_entity.clone(),
-                        }
-                    })
-                },
-            )
-            .ok();
         cx.notify();
+        // 用户就在应用里 → 纸条走主窗口 overlay，不另开窗；阅读场景 → 开悬浮卡。
+        if self
+            .capture
+            .as_ref()
+            .map(|d| d.we_are_foreground)
+            .unwrap_or(false)
+        {
+            CaptureAction::Close(close_old)
+        } else {
+            CaptureAction::OpenCard { close_old }
+        }
     }
+
 
     /// 取消捕捉：丢弃草稿，清空输入。
     fn cancel_capture(&mut self, window: &mut Window, cx: &mut App) {
