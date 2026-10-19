@@ -3,7 +3,8 @@
 //! 为什么需要这层——gpui 0.2.2 在 Windows 上的两个缺口（2026-10-19 源码级确认）：
 //! 1. **窗口拖拽**：`PlatformWindow::start_window_move` 的 trait 默认体是空函数，
 //!    Windows 平台未覆写——自定义标题栏的拖拽必须自己发
-//!    `ReleaseCapture + SendMessageW(WM_NCLBUTTONDOWN, HTCAPTION)`。
+//!    `ReleaseCapture + PostMessageW(WM_NCLBUTTONDOWN, HTCAPTION)`（必须用 Post，
+//!    Send 会把模态循环塞进 gpui 的 AppCell 借用期内，嵌套消息重入即 panic）。
 //! 2. **全局热键**：gpui 无全局热键 API——捕捉层（⌥⇧C）用 `RegisterHotKey`
 //!    （hWnd=NULL，走线程消息队列）+ 独立线程消息循环实现；命中后模拟 Ctrl+C
 //!    复制前台选区、读剪贴板与前台窗口标题，交给 UI 层。
@@ -48,8 +49,14 @@ mod imp {
     const VK_CONTROL: u8 = 0x11;
     const VK_C: u8 = 0x43;
     const VK_X: u8 = 0x58;
+    const VK_SHIFT: u8 = 0x10;
+    const VK_MENU: u8 = 0x12; // Alt
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    /// 修饰键未松开的最长等待：用户按下 ⌥⇧C 后手指还压着键，必须等松开再合成 Ctrl+C。
+    const MOD_RELEASE_TIMEOUT: Duration = Duration::from_millis(1200);
+    /// Ctrl+C 后等剪贴板更新的最长窗口（目标 App 异步响应）。
+    const CLIPBOARD_WAIT: Duration = Duration::from_millis(600);
 
     #[repr(C)]
     struct Msg {
@@ -73,7 +80,8 @@ mod imp {
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn GetCurrentProcessId() -> u32;
         fn ReleaseCapture() -> i32;
-        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
         fn SetForegroundWindow(hwnd: isize) -> i32;
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn GetForegroundWindow() -> isize;
@@ -125,13 +133,17 @@ mod imp {
         })
     }
 
-    /// 发起窗口拖拽：释放鼠标捕获后发送 WM_NCLBUTTONDOWN(HTCAPTION)，
+    /// 发起窗口拖拽：释放鼠标捕获后**投递** WM_NCLBUTTONDOWN(HTCAPTION)，
     /// 让 DefWindowProc 进入系统模态移动循环（最大化窗口拖动=还原，原生行为）。
+    /// 必须用 PostMessage 而非 SendMessage：本函数在点击回调里被调，此刻 gpui 的
+    /// AppCell 正被借用；SendMessage 会让模态循环**嵌套在借用内**运转，任何嵌套
+    /// 消息（WM_PAINT 等）重入 gpui 即触发 `RefCell already borrowed` panic 闪退。
+    /// PostMessage 把模态循环推迟到回调结束、借用释放之后，安全。
     pub fn begin_window_drag() {
         if let Some(hwnd) = our_hwnd() {
             unsafe {
                 ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             }
         }
     }
@@ -217,6 +229,32 @@ mod imp {
         }
     }
 
+    /// 等用户把 Alt/Shift 松开（⌥⇧C 命中时手指还压着键）。
+    /// 若超时仍未松开，强制合成 Alt/Shift key-up，避免 Ctrl+C 被污染成
+    /// Ctrl+Alt+Shift+C（目标 App 不认，剪贴板不会更新——真机踩过的坑）。
+    /// 返回是否自然松开。
+    fn wait_modifiers_released(timeout: Duration) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            let held = unsafe {
+                (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0
+            };
+            if !held {
+                return true;
+            }
+            if start.elapsed() >= timeout {
+                unsafe {
+                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+                    keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0);
+                }
+                std::thread::sleep(Duration::from_millis(30));
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// 模拟一次 Ctrl+C（keybd_event，旧 API 但零结构体风险）。
     fn send_copy() {
         unsafe {
@@ -230,15 +268,43 @@ mod imp {
         }
     }
 
-    /// 完整捕捉流程：先记前台窗口 → Ctrl+C → 等剪贴板 → 对比捕前内容。
-    /// 与捕前相同（没选中新东西）则 `got_text = false`。
+    /// 剪贴板是否已换成新内容（与捕前不同且非空）。
+    fn clipboard_is_new(after: &Option<String>, before: &Option<String>) -> bool {
+        after.is_some() && after != before
+    }
+
+    /// 轮询等剪贴板变化：目标 App 响应 Ctrl+C 是异步的，固定睡一觉在慢宿主上会读空。
+    fn wait_clipboard_change(before: &Option<String>, window: Duration) -> Option<String> {
+        let deadline = std::time::Instant::now() + window;
+        let mut after = read_clipboard_text();
+        loop {
+            if clipboard_is_new(&after, before) {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+            after = read_clipboard_text();
+        }
+        after
+    }
+
+    /// 完整捕捉流程：先记前台窗口 → 等 Alt/Shift 松开 → Ctrl+C → 轮询等剪贴板
+    /// 更新 → 与捕前内容对比。与捕前相同（没选中新东西）则 `got_text = false`。
     pub fn capture_selection() -> CapturedText {
         let (app, window_title) = foreground_window();
         let before = read_clipboard_text();
+        wait_modifiers_released(MOD_RELEASE_TIMEOUT);
         send_copy();
-        std::thread::sleep(Duration::from_millis(160));
-        let after = read_clipboard_text().unwrap_or_default();
-        let changed = after != before.unwrap_or_default();
+        let mut after = wait_clipboard_change(&before, CLIPBOARD_WAIT);
+        // 一次重试：浏览器渲染进程忙时，首次 Ctrl+C 偶尔没落到剪贴板。
+        if !clipboard_is_new(&after, &before) {
+            send_copy();
+            after = wait_clipboard_change(&before, Duration::from_millis(300));
+        }
+        let after = after.unwrap_or_default();
+        let changed = Some(&after) != before.as_ref();
         let got_text = changed && !after.trim().is_empty();
         CapturedText {
             text: after,

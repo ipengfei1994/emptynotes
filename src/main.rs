@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton, MouseDownEvent, Stateful,
-    TitlebarOptions, Window, App,
+    AppContext, Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, Stateful, TitlebarOptions, Window, App,
 };
 use gpui_kit::*;
 use gpui_kit::base::Disableable;
@@ -207,8 +207,14 @@ impl AppState {
         }
 
         // 全局热键信号轮询：后台常驻，捕到草稿即开呼吸条。
+        // 关键约束：必须走 `AsyncApp::update_window`（内部 try_borrow_mut，
+        // AppCell 被主线程借走时返回 Err，本 tick 静默跳过）。不能直接
+        // `this.update(&mut cx, …)`——那条路径是 borrow_mut，主线程嵌套消息泵
+        // （窗口拖拽模态循环等）期间重入即 `RefCell already borrowed` panic
+        // （panic 跨 FFI 边界 → fail-fast → STATUS_STACK_BUFFER_OVERRUN 闪退）。
+        let wnd = window.window_handle();
         let signal = Arc::clone(&capture_signal);
-        cx.spawn(|this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp| {
+        cx.spawn(move |this: gpui::WeakEntity<AppState>, cx: &mut gpui::AsyncApp| {
             let mut cx = cx.clone();
             let mut ticks: u32 = 0;
             async move {
@@ -219,21 +225,27 @@ impl AppState {
                     ticks = ticks.wrapping_add(1);
                     let draft = signal.lock().unwrap().take();
                     if let Some(draft) = draft {
-                        this.update(&mut cx, |state, cx| {
-                            state.open_capture(draft);
-                            cx.notify();
-                        })
-                        .ok();
+                        let _ = cx.update_window(wnd, |_, _, cx| {
+                            if let Some(state) = this.upgrade() {
+                                state.update(cx, |state, cx| {
+                                    state.open_capture(draft);
+                                    cx.notify();
+                                });
+                            }
+                        });
                     }
                     // 呼吸线动画：捕捉条显示时每 ~720ms 翻转一次相位。
                     if ticks % 6 == 0 {
-                        this.update(&mut cx, |state, cx| {
-                            if state.capture.is_some() {
-                                state.breath = !state.breath;
-                                cx.notify();
+                        let _ = cx.update_window(wnd, |_, _, cx| {
+                            if let Some(state) = this.upgrade() {
+                                state.update(cx, |state, cx| {
+                                    if state.capture.is_some() {
+                                        state.breath = !state.breath;
+                                        cx.notify();
+                                    }
+                                });
                             }
-                        })
-                        .ok();
+                        });
                     }
                 }
             }
