@@ -18,7 +18,6 @@
 //! 全幅展开态，正是「一切皆是卡片」在界面层的落地。
 
 use std::borrow::Cow;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -53,6 +52,7 @@ use emptynotes::card::{
 };
 use emptynotes::id::NoteId;
 use emptynotes::storage::json::assemblies::{load_assemblies, save_assemblies};
+use emptynotes::storage::json::cards::load_cards;
 use emptynotes::ui::card_view::{CardRow, CardView};
 
 /// 阅读区衬线字体：Noto Serif SC（思源宋体同源，已随系统安装）。
@@ -142,10 +142,10 @@ impl AppState {
     fn new(
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
-        inbox_dir: &Path,
+        cards_path: &Path,
         assemblies_path: &Path,
     ) -> Self {
-        let mut cards = load_cards(inbox_dir);
+        let mut cards = load_cards(cards_path);
         cards.extend(seed_cards());
         // 去重：同一 ID 只保留一张（磁盘优先，seed 次之）。防止「磁盘已存 + seed 又播种」
         // 导致同一张卡在列表里出现两次、计数与行数不一致。NoteId 只实现 PartialEq（无 Hash），
@@ -376,26 +376,6 @@ impl AppState {
             .map(|(i, _)| i)
             .collect()
     }
-}
-
-/// 从磁盘加载某个目录下的所有 card JSON（inbox / archive 等）。
-///
-/// 解析失败的文件（例如旧版 Zettel 格式）会被静默跳过，不阻断启动。
-fn load_cards(dir: &Path) -> Vec<Card> {
-    let mut out = Vec::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                if let Ok(data) = fs::read_to_string(&path) {
-                    if let Ok(card) = serde_json::from_str::<Card>(&data) {
-                        out.push(card);
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 /// 把 "2026-10-14 09:12" 解析为 UTC 时间（播种数据用，保序）。
@@ -2742,7 +2722,7 @@ fn main() {
             gpui_kit::init(cx);
             apply_empty_notes_theme(cx);
 
-            let inbox_dir = PathBuf::from("data/inbox");
+            let cards_path = PathBuf::from("data/cards.json");
             let assemblies_path = PathBuf::from("data/assemblies.json");
 
             gpui_kit::open_window(
@@ -2760,7 +2740,7 @@ fn main() {
                 cx,
                 |window, cx| {
                     let state =
-                        cx.new(|cx| AppState::new(window, cx, &inbox_dir, &assemblies_path));
+                        cx.new(|cx| AppState::new(window, cx, &cards_path, &assemblies_path));
                     cx.new(|cx| RootView::new(state.clone(), cx))
                 },
             )

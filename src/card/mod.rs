@@ -35,6 +35,6 @@ pub use provenance::Provenance;
 pub use source_kind::SourceKind;
 pub use status::CardStatus;
 
-/// 卡片唯一坐标。复用仓库既有 [`crate::id::NoteId`](crate::id::NoteId)（Timestamp/Uuid/Luhmann 三形态），
+/// 卡片唯一坐标。复用仓库既有 [`crate::id::NoteId`](crate::id::NoteId)（Timestamp/Luhmann 两形态），
 /// 避免引入第二套 ID 系统；满足「ID 即坐标」（P13）。
 pub type CardId = crate::id::NoteId;

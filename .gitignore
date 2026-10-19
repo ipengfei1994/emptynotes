@@ -5,3 +5,9 @@
 # 内部文档与设计预览：仅本地保留，不进仓库
 docs/
 icon-preview.html
+
+# 运行时用户数据：本地优先存储，不进仓库（_legacy 为旧格式留存，待确认后整删）
+/data/cards.json
+/data/assemblies.json
+/data/feed_state.json
+/data/_legacy/

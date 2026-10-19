@@ -1,52 +1,34 @@
-use tempfile::tempdir;
-use emptynotes::error::AppError;
+use emptynotes::card::{Card, CardKind, Provenance};
 use emptynotes::id::NoteId;
-use emptynotes::workflow::inbox::Inbox;
+use emptynotes::storage::json::cards::{load_cards, save_cards};
+use tempfile::tempdir;
 
-#[test]
-fn test_create_card() -> Result<(), AppError> {
-    let temp_dir = tempdir()?;
-    let inbox_dir = temp_dir.path().join("inbox");
-    let inbox_path = inbox_dir.to_str().ok_or_else(|| {
-        AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "Invalid path",
-        ))
-    })?;
-    let inbox = Inbox::new(inbox_path);
-    let card = inbox.create_card(
-        NoteId::Timestamp("20250425120000".to_string()),
-        "Test Note".to_string(),
-        "Test content.".to_string(),
-    )?;
-    assert_eq!(card.title, "Test Note");
-    assert_eq!(card.blocks.len(), 1);
-    Ok(())
+fn now() -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339("2026-10-19T10:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
 }
 
 #[test]
-fn test_load_card() -> Result<(), AppError> {
-    let temp_dir = tempdir()?;
-    let inbox_dir = temp_dir.path().join("inbox");
-    let inbox_path = inbox_dir.to_str().ok_or_else(|| {
-        AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "Invalid path",
-        ))
-    })?;
-    let inbox = Inbox::new(inbox_path);
+fn cards_survive_save_and_load_roundtrip() {
+    let dir = tempdir().expect("temp dir");
+    let path = dir.path().join("cards.json");
+    let card = Card::new(
+        NoteId::Luhmann("21/3a1".into()),
+        CardKind::Permanent,
+        "论提问的质量",
+        Provenance::manual(now()),
+        now(),
+    );
+    save_cards(&path, std::slice::from_ref(&card)).expect("save");
+    let loaded = load_cards(&path);
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].title, "论提问的质量");
+    assert_eq!(loaded[0].id, card.id);
+}
 
-    let id = "20250425120000".to_string();
-    let card = inbox.create_card(
-        NoteId::Timestamp(id.clone()),
-        "Test Note".to_string(),
-        "Test content.".to_string(),
-    )?;
-
-    let loaded = inbox.load_card(&id)?;
-
-    assert_eq!(loaded.id, card.id);
-    assert_eq!(loaded.title, "Test Note");
-    assert_eq!(loaded.blocks.len(), 1);
-    Ok(())
+#[test]
+fn missing_cards_file_loads_empty() {
+    let dir = tempdir().expect("temp dir");
+    assert!(load_cards(&dir.path().join("nope.json")).is_empty());
 }
