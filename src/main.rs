@@ -125,10 +125,10 @@ enum ViewMode {
 /// `AppState::receive_capture` 的说明：`open_window` 会同步 draw 新窗口）。
 enum CaptureAction {
     /// 关掉这张旧的悬浮捕捉卡（可能为 None）。
-    Close(Option<gpui::WindowHandle<CaptureCardView>>),
+    Close(Option<gpui::WindowHandle<gpui_kit::base::Root>>),
     /// 关掉旧的（若有），再开一张新的悬浮捕捉卡。
     OpenCard {
-        close_old: Option<gpui::WindowHandle<CaptureCardView>>,
+        close_old: Option<gpui::WindowHandle<gpui_kit::base::Root>>,
     },
 }
 
@@ -139,7 +139,7 @@ enum CaptureAction {
 fn open_capture_card(
     state_entity: &gpui::Entity<AppState>,
     cx: &mut App,
-) -> Option<gpui::WindowHandle<CaptureCardView>> {
+) -> Option<gpui::WindowHandle<gpui_kit::base::Root>> {
     let card_size = size(px(620.), px(300.));
     let origin = cx
         .displays()
@@ -166,14 +166,17 @@ fn open_capture_card(
             is_minimizable: false,
             ..Default::default()
         },
-        |_, cx| {
-            cx.new(|cx| {
-                // 悬浮卡内的呼吸动画要跟着 AppState 的相位走。
+        |window, cx| {
+            // 捕捉卡视图 + 观察 AppState 驱动呼吸动画。
+            let view = cx.new(|cx| {
                 cx.observe(&entity, |_, _, cx| cx.notify()).detach();
                 CaptureCardView {
                     state: entity.clone(),
                 }
-            })
+            });
+            // 与主窗口同构：根必须是 base::Root——主题底色 / 全局文字色 /
+            // 文字选区层都由它（注册的全局插件）提供，裸视图会渲染成黑底黑字。
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
         },
     )
     .ok()
@@ -211,7 +214,7 @@ struct AppState {
     /// 「加一句我的问题（可选）」输入框状态。
     capture_question_state: gpui::Entity<InputState>,
     /// 阅读场景的悬浮捕捉卡窗口（`WindowKind::PopUp`，不抢焦点）。None = 未开。
-    strip_window: Option<gpui::WindowHandle<CaptureCardView>>,
+    strip_window: Option<gpui::WindowHandle<gpui_kit::base::Root>>,
     /// 自身实体句柄（弱引用），用于方法内部触发重渲染通知。
     entity: Option<gpui::WeakEntity<AppState>>,
 }
@@ -1033,6 +1036,7 @@ impl Render for CaptureCardView {
         v_flex()
             .size_full()
             .bg(theme.muted) // 书桌衬底，与主界面同一语法
+            .text_color(theme.foreground)
             .p(px(2.))
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "Escape" {
