@@ -6,6 +6,10 @@ use serde::{Deserialize, Serialize};
 /// 原文是证据，理解才是知识。出处卡（[`CardKind::Source`](super::CardKind::Source)）永不修改、只引用。
 ///
 /// `source_kind` 即本模块的 [`SourceKind`]（已从旧 `models::material` 上提，旧模块已删除）。
+///
+/// `location` / `media_path` 是捕捉层的 best-effort 自动带字段：
+/// - `location`：前台窗口的 URL / 文件路径（best-effort，深链提取需 UIA/COM，暂为占位）。
+/// - `media_path`：截图等原始素材落盘路径（DIB→BMP 存入 `data/_raw/<id>/`）。
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Provenance {
     /// 捕获方式。
@@ -18,6 +22,12 @@ pub struct Provenance {
     pub app: Option<String>,
     /// 捕获时窗口标题。
     pub window: Option<String>,
+    /// best-effort 出处坐标：前台窗口的 URL / 文件路径（提取深度有限，详见 `platform::foreground_location`）。
+    #[serde(default)]
+    pub location: Option<String>,
+    /// 原始素材（截图等）落盘路径；文本捕获为 `None`。
+    #[serde(default)]
+    pub media_path: Option<String>,
     /// 捕获时间（自动记录，用户不可编辑）。
     pub captured_at: DateTime<Utc>,
 }
@@ -31,6 +41,8 @@ impl Provenance {
             url: None,
             app: None,
             window: None,
+            location: None,
+            media_path: None,
             captured_at,
         }
     }

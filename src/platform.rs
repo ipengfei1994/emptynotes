@@ -12,7 +12,7 @@
 
 use std::sync::OnceLock;
 
-/// 一次全局热键捕捉的成果：选中的文字 + 出处线索。
+/// 一次全局热键捕捉的成果：选中的文字 + 出处线索 + 可选原始素材。
 #[derive(Debug, Clone)]
 pub struct CapturedText {
     /// 选中的文字（剪贴板内容）。
@@ -21,6 +21,10 @@ pub struct CapturedText {
     pub app: Option<String>,
     /// 前台窗口标题。
     pub window_title: Option<String>,
+    /// best-effort 出处坐标：前台窗口的 URL / 文件路径（提取深度有限，详见 `foreground_location`）。
+    pub location: Option<String>,
+    /// 截图等原始素材（剪贴板 DIB 字节）；文本捕获为 `None`。
+    pub media: Option<Vec<u8>>,
     /// 是否捕到了新文字（与捕前剪贴板不同）。
     pub got_text: bool,
 }
@@ -38,10 +42,12 @@ mod imp {
     const HTCAPTION: usize = 2;
     const SW_RESTORE: i32 = 9;
     const CF_UNICODETEXT: u32 = 13;
+    const CF_DIB: u32 = 8;
     const MOD_ALT: u32 = 0x0001;
     const MOD_SHIFT: u32 = 0x0004;
     const VK_CONTROL: u8 = 0x11;
     const VK_C: u8 = 0x43;
+    const VK_X: u8 = 0x58;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
@@ -86,6 +92,7 @@ mod imp {
         fn GetClipboardData(format: u32) -> isize;
         fn GlobalLock(handle: isize) -> *const u16;
         fn GlobalUnlock(handle: isize) -> i32;
+        fn GlobalSize(handle: isize) -> usize;
         fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
     }
 
@@ -237,8 +244,77 @@ mod imp {
             text: after,
             app,
             window_title,
+            location: foreground_location(),
+            media: None,
             got_text,
         }
+    }
+
+    /// 读剪贴板中的位图（CF_DIB），原样返回 DIB 字节（含 BITMAPINFOHEADER）。
+    /// 无图像时返回 `None`。调用方负责把它写成 BMP 文件。
+    pub fn read_clipboard_dib() -> Option<Vec<u8>> {
+        unsafe {
+            if OpenClipboard(0) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(CF_DIB);
+            let bytes = if handle == 0 {
+                None
+            } else {
+                let size = GlobalSize(handle);
+                let ptr = GlobalLock(handle) as *const u8;
+                if ptr.is_null() || size == 0 {
+                    None
+                } else {
+                    Some(std::slice::from_raw_parts(ptr, size).to_vec())
+                }
+            };
+            if handle != 0 {
+                GlobalUnlock(handle);
+            }
+            CloseClipboard();
+            bytes
+        }
+    }
+
+    /// best-effort 出处坐标：前台窗口的 URL / 文件路径。
+    ///
+    /// 深度提取（浏览器地址栏、编辑器当前文件）需要 UI Automation / COM，**暂未接入**；
+    /// 此处只做轻量启发：文件管理器类 App 直接把窗口标题当作文件夹线索，其余返回 `None`
+    /// （窗口标题已由 `window_title` 携带，不必重复）。这是捕捉层「自动带」的占位骨架，
+    /// 后续接 UIA 时能直接填进同一个字段。
+    fn foreground_location() -> Option<String> {
+        let (_app, title) = foreground_window();
+        match title {
+            Some(t) if is_explorer_like(&t) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// 极简启发：标题以「桌面 / 此电脑 / 盘符」开头或含「 - 资源管理器」视为文件管理器。
+    fn is_explorer_like(title: &str) -> bool {
+        let t = title.trim();
+        t.starts_with("桌面")
+            || t.starts_with("此电脑")
+            || t.starts_with("文档")
+            || t.starts_with("::")
+            || t.ends_with("资源管理器")
+    }
+
+    /// 截图热键流程：剪贴板里有图像就返回 DIB；否则回退为选中文字捕获。
+    pub fn capture_screenshot() -> CapturedText {
+        if let Some(dib) = read_clipboard_dib() {
+            let (app, window_title) = foreground_window();
+            return CapturedText {
+                text: String::new(),
+                app,
+                window_title,
+                location: foreground_location(),
+                media: Some(dib),
+                got_text: false,
+            };
+        }
+        capture_selection()
     }
 
     /// 启动全局热键 ⌥⇧C 监听线程：命中即回调 `on_capture`。
@@ -273,6 +349,33 @@ mod imp {
             }
         });
     }
+
+    /// 截图热键（⌥⇧X，best-effort）：命中即尝试读剪贴板图像，有则回传 DIB，
+    /// 无则回退为选中文字捕获。注册失败（被占用）只告警、不阻断。
+    pub fn spawn_screenshot_hotkey<F>(mut on_capture: F)
+    where
+        F: FnMut(CapturedText) + Send + 'static,
+    {
+        std::thread::spawn(move || {
+            let ok = unsafe { RegisterHotKey(0, 1, MOD_ALT | MOD_SHIFT, VK_X as u32) };
+            if ok == 0 {
+                eprintln!("[EmptyNotes] 截图热键 ⌥⇧X 注册失败（可能被占用），截图捕获不可用");
+                return;
+            }
+            eprintln!("[EmptyNotes] 截图热键 ⌥⇧X 已就绪：剪贴板有图即存为截图卡");
+            let mut msg: Msg = unsafe { std::mem::zeroed() };
+            loop {
+                let ret = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
+                if ret <= 0 {
+                    break;
+                }
+                if msg.message == WM_HOTKEY {
+                    on_capture(capture_screenshot());
+                    activate_our_window();
+                }
+            }
+        });
+    }
 }
 
 // ──────────────────────────────────────────────────────────── 非 Windows 桩
@@ -294,10 +397,23 @@ mod imp {
             text: String::new(),
             app: None,
             window_title: None,
+            location: None,
+            media: None,
             got_text: false,
         }
     }
+    pub fn read_clipboard_dib() -> Option<Vec<u8>> {
+        None
+    }
+    pub fn capture_screenshot() -> CapturedText {
+        capture_selection()
+    }
     pub fn spawn_capture_hotkey<F>(_on_capture: F)
+    where
+        F: FnMut(CapturedText) + Send + 'static,
+    {
+    }
+    pub fn spawn_screenshot_hotkey<F>(_on_capture: F)
     where
         F: FnMut(CapturedText) + Send + 'static,
     {
