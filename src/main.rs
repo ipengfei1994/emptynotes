@@ -1631,22 +1631,23 @@ fn capture_card_content(
                 }),
         );
 
-    // 刊头：呼吸点 + 标题 + 取消
+    // 卡头：状态点 + ID 面包屑（与 CardView::full 同一语言）+ 取消。
+    // 这是「一张正在生成的卡」，头是卡头，不是窗口刊头——把非卡元素收编回卡片。
     let header = h_flex()
         .items_center()
         .gap_2()
         .child(
             div()
-                .size(px(8.))
+                .size(px(7.))
                 .rounded_full()
-                .bg(ink)
-                .opacity(if state.breath { 1.0 } else { 0.4 }),
+                .bg(theme.danger), // 新捕 = Inbox（朱砂），与 CardView 状态点一致
         )
         .child(
             div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("吸气 · 新的菩提"),
+                .font_family(MONO_FONT)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("新的菩提 · #temp"),
         )
         .child(div().flex_1())
         .child(
@@ -1698,11 +1699,12 @@ fn capture_card_content(
         )
     });
 
-    // 出处行：等宽。App · 窗口标题 · 时间（自动带，不可改）
+    // 出处行（#8）：等宽。App · 窗口标题 · 时间（自动带，不可改）
     let provenance = div()
         .font_family(MONO_FONT)
         .text_xs()
         .text_color(theme.muted_foreground)
+        .min_w_0() // 与卡内其它行一致：长标题在卡内收成省略号，不溢出
         .truncate()
         .child(format!("出处 · {}", provenance_parts.join(" · ")));
 
@@ -1711,52 +1713,39 @@ fn capture_card_content(
         .id("capture-question")
         .w_full();
 
+    // 卡身：纸卡外壳——与 CardView::full 同一套圆角/描边/底色/投影。
+    // 浮在选区旁 = 一张正在生成的卡，不是独立窗口面板（收编非卡元素）。
+    let card = v_flex()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .overflow_hidden()
+        .child(header.p(px(14.)))
+        .child(div().h(px(1.)).bg(theme.border.opacity(0.5)))
+        .child(
+            v_flex()
+                .gap(px(14.))
+                .p(px(14.))
+                .child(quote_block)
+                .child(provenance)
+                .child(note_input),
+        )
+        .child(footer.p(px(14.)));
+
     if floating {
-        // 偏虚柔面：透明窗口 + 半透明面板 + 细边 + 柔影 + 2px 透明光晕。
-        v_flex()
-            .w_full()
-            .h_full()
-            .m(px(2.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(theme.border.opacity(0.5))
-            .bg(theme.background.opacity(0.92))
-            .shadow_md()
-            .overflow_hidden()
-            .child(header.p_3())
-            .child(div().h(px(1.)).bg(theme.border.opacity(0.4)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .p_3()
-                    .overflow_y_scrollbar()
-                    .child(quote_block)
-                    .child(provenance)
-                    .child(note_input),
-            )
-            .child(footer.p_3())
+        // 浮在选区旁：透明窗口 + 略透纸卡（保留「偏虚」的轻盈感）+ 柔影抬起。
+        div()
+            .size_full()
+            .p(px(2.))
+            .child(card.bg(theme.background.opacity(0.97)).shadow_md())
     } else {
-        // 主窗口 overlay：原纸卡（桌面压暗衬托）。
-        v_flex()
+        // 主窗口 overlay：纸卡压暗衬托。
+        card
             .w_full()
             .max_w(px(560.))
             .mx_6()
-            .p_6()
-            .gap_4()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background)
             .shadow_md()
-            .child(header)
-            .child(quote_block)
-            .child(provenance)
-            .child(note_input)
-            .child(footer)
     }
 }
 
