@@ -1430,15 +1430,20 @@ fn render_full_card(
                         .child(
                             div()
                                 .w_full()
+                                .min_h_full() // 撑满视口：卡片在书桌正中，而不是贴顶留一大片死空间
                                 .flex()
-                                .justify_center()
+                                .flex_col()
+                                .items_center()
                                 .px_6()
                                 .py_6()
                                 .child(
                                     // 纸卡本体：面积随内容自适应（宽高都不强撑），
                                     // 上限仍是行宽纪律 ≤700px。
+                                    // my_auto = 垂直安全居中——卡片比视口矮时居中，
+                                    // 比视口高时 margin 归零、从顶部完整可滚（不会被裁掉上半张）。
                                     v_flex()
                                         .max_w(px(READING_MEASURE))
+                                        .my_auto()
                                         .gap(px(20.))
                                         .p(px(28.))
                                         .rounded(px(12.))
@@ -1446,8 +1451,12 @@ fn render_full_card(
                                         .border_color(theme.border)
                                         .bg(theme.background)
                                         .shadow_md()
-                                        .ml(ox)
-                                        .mt(oy)
+                                        .overflow_hidden() // 任何内容都不得画出纸卡圆角之外
+                                        // 拖拽偏移用 relative 定位：不影响布局尺寸，
+                                        // 也不会和居中的 auto margin 互相覆盖。
+                                        .relative()
+                                        .left(ox)
+                                        .top(oy)
                                         .cursor(CursorStyle::OpenHand)
                                         .on_mouse_down(
                                             MouseButton::Left,

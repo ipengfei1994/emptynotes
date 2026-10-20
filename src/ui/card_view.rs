@@ -311,6 +311,7 @@ fn render_provenance(p: &Provenance, theme: &Theme) -> Div {
     h_flex()
         .items_center()
         .gap_2()
+        .min_w_0() // 行本身允许收缩（flex 列内 stretch 宽度受纸卡约束）
         .child(
             Icon::new(name)
                 .size_5()
@@ -321,6 +322,11 @@ fn render_provenance(p: &Provenance, theme: &Theme) -> Div {
                 .font_family(MONO_FONT)
                 .text_xs()
                 .text_color(theme.muted_foreground)
+                // min_w_0 + flex_1 + truncate：长来源标题在卡内收成省略号，
+                // 绝不把时间戳顶出纸卡右边（min-width:auto 是溢出元凶）。
+                .min_w_0()
+                .flex_1()
+                .truncate()
                 .child(format!("来源 · {} · {}", src, when)),
         )
 }
