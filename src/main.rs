@@ -31,7 +31,8 @@ use std::time::Duration;
 
 use gpui::{
     point, size, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, Render, Stateful, TitlebarOptions, Window, WindowBounds, WindowKind,
+    MouseDownEvent, Render, Stateful, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind,
 };
 use gpui_kit::*;
 use gpui_kit::base::Disableable;
@@ -92,6 +93,8 @@ struct CaptureDraft {
     got_text: bool,
     /// 捕捉发生时前台是不是 EmptyNotes 自己（决定「纸条」还是「静默吸气」）。
     we_are_foreground: bool,
+    /// 选区/光标屏幕坐标（逻辑像素），用于把捕捉框锚定在选中内容旁边。
+    anchor: Option<(f32, f32)>,
 }
 
 impl From<platform::CapturedText> for CaptureDraft {
@@ -105,6 +108,7 @@ impl From<platform::CapturedText> for CaptureDraft {
             captured_at: Utc::now(),
             got_text: c.got_text,
             we_are_foreground: c.we_are_foreground,
+            anchor: c.anchor,
         }
     }
 }
@@ -131,7 +135,8 @@ enum CaptureAction {
     },
 }
 
-/// 开一张悬浮捕捉卡：右下角（主显示器、任务栏上方）。
+/// 开一张悬浮捕捉卡：锚定在「选中内容旁边」（选区结束处正下方，越界则翻到上方/左侧），
+/// 偏虚、不硬、抢焦点——出现即可直接打字、按钮首点即应。
 ///
 /// 必须在 AppState 的 `update` 之外调用——`open_window` 会同步渲染新窗口，
 /// 而新窗口的 render 要读 AppState。
@@ -139,18 +144,46 @@ fn open_capture_card(
     state_entity: &gpui::Entity<AppState>,
     cx: &mut App,
 ) -> Option<gpui::WindowHandle<gpui_kit::base::Root>> {
-    let card_size = size(px(620.), px(300.));
-    let origin = cx
+    let card_size = size(px(440.), px(360.));
+    let display = cx
         .displays()
         .first()
         .map(|d| d.bounds())
-        .map(|b| {
-            point(
-                b.origin.x + b.size.width - card_size.width - px(24.),
-                b.origin.y + b.size.height - card_size.height - px(80.),
-            )
-        })
-        .unwrap_or_else(|| point(px(100.), px(100.)));
+        .unwrap_or_else(|| Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1920.), px(1080.)),
+        });
+    // 锚点：选区结束处（屏幕逻辑坐标）；无则用屏幕右下角回退。
+    let anchor = state_entity
+        .read(cx)
+        .capture
+        .as_ref()
+        .and_then(|d| d.anchor)
+        .map(|(x, y)| point(px(x), px(y)));
+    let origin = match anchor {
+        Some(p) => {
+            // 框浮在选区正下方，留出 12px 呼吸；先试下方，越界再翻到上方 / 左侧。
+            let mut o = point(p.x + px(8.), p.y + px(12.));
+            if o.x + card_size.width > display.origin.x + display.size.width {
+                o.x = p.x - card_size.width - px(8.);
+            }
+            if o.y + card_size.height > display.origin.y + display.size.height {
+                o.y = p.y - card_size.height - px(12.);
+            }
+            // 极端小屏仍夹进可见区，避免跑到屏幕外。
+            o.x = o.x
+                .max(display.origin.x + px(8.))
+                .min(display.origin.x + display.size.width - card_size.width - px(8.));
+            o.y = o.y
+                .max(display.origin.y + px(8.))
+                .min(display.origin.y + display.size.height - card_size.height - px(8.));
+            o
+        }
+        None => point(
+            display.origin.x + display.size.width - card_size.width - px(24.),
+            display.origin.y + display.size.height - card_size.height - px(80.),
+        ),
+    };
     let entity = state_entity.clone();
     cx.open_window(
         WindowOptions {
@@ -159,10 +192,11 @@ fn open_capture_card(
                 size: card_size,
             })),
             titlebar: None, // 无边框：捕捉卡自己就是全部 chrome
-            focus: false,   // 不抢焦点——阅读照常
+            focus: true,   // 抢焦点——捕捉框一出现就是当下注意力所在，可直接打字
             kind: WindowKind::PopUp, // 置顶 + 不进任务栏
             is_resizable: false,
             is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent, // 偏虚：窗口本体透明，只露柔化面板
             ..Default::default()
         },
         |window, cx| {
@@ -171,6 +205,7 @@ fn open_capture_card(
                 cx.observe(&entity, |_, _, cx| cx.notify()).detach();
                 CaptureCardView {
                     state: entity.clone(),
+                    focused_once: false,
                 }
             });
             // 与主窗口同构：根必须是 base::Root——主题底色 / 全局文字色 /
@@ -243,7 +278,7 @@ impl AppState {
         cards.sort_by(|a, b| b.created.cmp(&a.created));
 
         let capture_question_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("加一句我的问题（可选）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("写一句自己的话 / 连接（可选）"));
         let connect_query_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选卡片…"));
 
@@ -1040,29 +1075,38 @@ impl gpui::Render for RootView {
 /// 悬浮捕捉卡（阅读场景）：独立小窗的根视图。
 ///
 /// 窗口属性由 `open_capture` 决定——`WindowKind::PopUp`（置顶、不进任务栏）+
-/// `focus: false`（创建不激活）。用户点进输入框才会激活窗口打字；
-/// 点按钮 / Esc 走 AppState 的确认/取消，并顺手 `window.remove_window()` 自关。
+/// `focus: true`（出现即抢焦点，可直接打字）+ `window_background: Transparent`
+/// （偏虚）。点按钮 / Esc 走 AppState 的确认/取消，并顺手 `window.remove_window()` 自关。
 struct CaptureCardView {
     state: gpui::Entity<AppState>,
+    /// 仅首次渲染时把焦点交给笔记输入框，避免每次重渲染都抢焦点。
+    focused_once: bool,
 }
 
 impl Render for CaptureCardView {
     fn render(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
+        // 出现即聚焦「自己的话」输入框——捕捉框本就是当下注意力所在。
+        // 聚焦需可变借用 cx，必须放在任何不可变借用（theme / state）之前，避免借用冲突。
+        let input = self.state.read(cx).capture_question_state.clone();
+        if !self.focused_once {
+            cx.focus_view(&input, window);
+            self.focused_once = true;
+        }
+
+        let theme = cx.theme();
         let state = self.state.read(cx);
         let state_entity = self.state.clone();
-        let theme = cx.theme();
 
         // Esc = 取消捕捉（与主窗口语义一致）。
         let esc_entity = state_entity.clone();
+        // 根透明：窗口本体透明，只让内部柔面显形，营造「偏虚」感。
         v_flex()
             .size_full()
-            .bg(theme.muted) // 书桌衬底，与主界面同一语法
             .text_color(theme.foreground)
-            .p(px(2.))
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "Escape" {
                     esc_entity.update(cx, |s, cx| {
@@ -1074,17 +1118,7 @@ impl Render for CaptureCardView {
                 }
             })
             .when_some(state.capture.as_ref(), |this, draft| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .child(
-                            capture_card_content(draft, &state, &state_entity, cx, true)
-                                .w_full()
-                                .shadow_md(),
-                        ),
-                )
+                this.child(capture_card_content(draft, &state, &state_entity, cx, true).size_full())
             })
     }
 }
@@ -1220,8 +1254,8 @@ fn render_capture_strip(
 ///
 /// 两处复用：
 /// - 主窗口内的 overlay（`floating = false`，桌面压暗衬托）；
-/// - 阅读场景的独立悬浮小窗（`floating = true`，`WindowKind::PopUp` + 不抢焦点，
-///   点「存为菩提 / 挂到 / 取消」后顺手把悬浮窗关掉）。
+/// - 阅读场景的独立悬浮小窗（`floating = true`，`WindowKind::PopUp` + 透明 + 抢焦点，
+///   偏虚柔面锚定在选区旁，点「存为菩提 / 挂到 / 取消」后顺手把悬浮窗关掉）。
 fn capture_card_content(
     draft: &CaptureDraft,
     state: &AppState,
@@ -1250,155 +1284,171 @@ fn capture_card_content(
         provenance_parts.push("含出处坐标".to_string());
     }
 
-    v_flex()
-                .w_full()
-                .max_w(px(560.))
-                .mx_6()
-                .p_6()
-                .gap_4()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .shadow_md()
-                // 顶部呼吸线：按 breath 相位在 0.35↔0.9 之间脉动
-                .child(
-                    div()
-                        .h(px(2.))
-                        .w_full()
-                        .rounded_full()
-                        .bg(ink)
-                        .opacity(if state.breath { 0.9 } else { 0.35 }),
-                )
-                // 刊头：呼吸点 + 「吸气 · 新的菩提」+ 取消
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(ink)
-                                .opacity(if state.breath { 1.0 } else { 0.4 }),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("吸气 · 新的菩提"),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .id("capture-cancel")
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .cursor(CursorStyle::PointingHand)
-                                .child("取消")
-                                .on_click(move |_, window, cx| {
-                                    entity_cancel.update(cx, |s, cx| {
-                                        s.cancel_capture(window, cx);
-                                        s.strip_window = None;
-                                        cx.notify();
-                                    });
-                                    if floating {
-                                        window.remove_window();
-                                    }
-                                }),
-                        ),
-                )
-                // 引文预览（朱砂引线）；没捕到新文字时给指引
-                .when(draft.got_text, |this| {
-                    this.child(
-                        // 外层普通 div 包住滚动区：统一具体类型
-                        div().child(
-                            div()
-                                .max_h(px(200.))
-                                .overflow_y_scrollbar()
-                                .child(
-                                    div()
-                                        .border_l_2()
-                                        .border_color(ink)
-                                        .pl_3()
-                                        .font_family(READING_FONT)
-                                        .text_base()
-                                        .line_height(rems(1.6))
-                                        .child(draft.quote.clone()),
-                                ),
-                        ),
-                    )
-                })
-                .when(!draft.got_text && draft.media_dib.is_some(), |this| {
-                    this.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("截图已捕获——将落盘为来源卡（OCR 文本待接入）"),
-                    )
-                })
-                .when(!draft.got_text && draft.media_dib.is_none(), |this| {
-                    this.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("没捕到新文字——先在源界面选中文字，再按 ⌥⇧C"),
-                    )
-                })
-                // 出处行：等宽。App · 窗口标题 · 时间（自动带，不可改）
-                .child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(format!("出处 · {}", provenance_parts.join(" · "))),
-                )
-                // 我的问题（可选）：自己的话从这一步开始
-                .child(
-                    Input::new(&state.capture_question_state)
-                        .id("capture-question")
-                        .w_full(),
-                )
-                // 出口：存为菩提（主操作）/ 挂到当前卡（引用，不复制）
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("capture-save")
-                                .primary()
-                                .flex_1()
-                                .icon(IconName::Check)
-                                .label("存为菩提")
-                                .on_click(move |_, window, cx| {
-                                    entity_save.update(cx, |s, cx| {
-                                        s.confirm_capture(false, window, cx);
-                                        s.strip_window = None;
-                                        cx.notify();
-                                    });
-                                    if floating {
-                                        window.remove_window();
-                                    }
-                                }),
-                        )
-                        .child(
-                            Button::new("capture-attach")
-                                .ghost()
-                                .flex_1()
-                                .icon(IconName::Link2)
-                                .label(attach_label)
-                                .on_click(move |_, window, cx| {
-                                    entity_attach.update(cx, |s, cx| {
-                                        s.confirm_capture(true, window, cx);
-                                        s.strip_window = None;
-                                        cx.notify();
-                                    });
-                                    if floating {
-                                        window.remove_window();
-                                    }
-                                }),
-                        ),
-                )
+    // 出口按钮（恒定在底部，不被引文挤出——修「没有保存按钮」）。
+    let footer = h_flex()
+        .gap_2()
+        .child(
+            Button::new("capture-save")
+                .primary()
+                .flex_1()
+                .icon(IconName::Check)
+                .label("存为菩提")
+                .on_click(move |_, window, cx| {
+                    entity_save.update(cx, |s, cx| {
+                        s.confirm_capture(false, window, cx);
+                        s.strip_window = None;
+                        cx.notify();
+                    });
+                    if floating {
+                        window.remove_window();
+                    }
+                }),
+        )
+        .child(
+            Button::new("capture-attach")
+                .ghost()
+                .flex_1()
+                .icon(IconName::Link2)
+                .label(attach_label)
+                .on_click(move |_, window, cx| {
+                    entity_attach.update(cx, |s, cx| {
+                        s.confirm_capture(true, window, cx);
+                        s.strip_window = None;
+                        cx.notify();
+                    });
+                    if floating {
+                        window.remove_window();
+                    }
+                }),
+        );
+
+    // 刊头：呼吸点 + 标题 + 取消
+    let header = h_flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .size(px(8.))
+                .rounded_full()
+                .bg(ink)
+                .opacity(if state.breath { 1.0 } else { 0.4 }),
+        )
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("吸气 · 新的菩提"),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("capture-cancel")
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .cursor(CursorStyle::PointingHand)
+                .child("取消")
+                .on_click(move |_, window, cx| {
+                    entity_cancel.update(cx, |s, cx| {
+                        s.cancel_capture(window, cx);
+                        s.strip_window = None;
+                        cx.notify();
+                    });
+                    if floating {
+                        window.remove_window();
+                    }
+                }),
+        );
+
+    // 引文预览（朱砂引线）；限定高度，确保按钮恒定可见。
+    let quote_block = div().when(draft.got_text, |this| {
+        this.child(
+            div()
+                .border_l_2()
+                .border_color(ink)
+                .pl_3()
+                .font_family(READING_FONT)
+                .text_base()
+                .line_height(rems(1.6))
+                .max_h(px(96.))
+                .overflow_y_scrollbar()
+                .child(draft.quote.clone()),
+        )
+    }).when(!draft.got_text && draft.media_dib.is_some(), |this| {
+        this.child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("截图已捕获——将落盘为来源卡（OCR 文本待接入）"),
+        )
+    }).when(!draft.got_text && draft.media_dib.is_none(), |this| {
+        this.child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("没捕到新文字——先在源界面选中文字，再按 ⌥⇧C"),
+        )
+    });
+
+    // 出处行：等宽。App · 窗口标题 · 时间（自动带，不可改）
+    let provenance = div()
+        .font_family(MONO_FONT)
+        .text_xs()
+        .text_color(theme.muted_foreground)
+        .truncate()
+        .child(format!("出处 · {}", provenance_parts.join(" · ")));
+
+    // 自己的话：zettelkasten 笔记主输入
+    let note_input = Input::new(&state.capture_question_state)
+        .id("capture-question")
+        .w_full();
+
+    if floating {
+        // 偏虚柔面：透明窗口 + 半透明面板 + 细边 + 柔影 + 2px 透明光晕。
+        v_flex()
+            .w_full()
+            .h_full()
+            .m(px(2.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(theme.border.opacity(0.5))
+            .bg(theme.background.opacity(0.92))
+            .shadow_md()
+            .overflow_hidden()
+            .child(header.p_3())
+            .child(div().h(px(1.)).bg(theme.border.opacity(0.4)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_3()
+                    .overflow_y_scrollbar()
+                    .child(quote_block)
+                    .child(provenance)
+                    .child(note_input),
+            )
+            .child(footer.p_3())
+    } else {
+        // 主窗口 overlay：原纸卡（桌面压暗衬托）。
+        v_flex()
+            .w_full()
+            .max_w(px(560.))
+            .mx_6()
+            .p_6()
+            .gap_4()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .shadow_md()
+            .child(header)
+            .child(quote_block)
+            .child(provenance)
+            .child(note_input)
+            .child(footer)
+    }
 }
 
 /// （F4）登记册视图：关键词稀疏索引，每词至多挂几条卡号；点卡号跳卡。

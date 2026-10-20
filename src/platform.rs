@@ -32,6 +32,9 @@ pub struct CapturedText {
     /// 是 → 纸条可以直接在应用里浮出（请补一句自己的话）；
     /// 否（用户在读书）→ 静默吸气落盘，只用屏幕边缘呼吸线回一声，绝不抢前台。
     pub we_are_foreground: bool,
+    /// 选区/光标的屏幕坐标（逻辑像素），用于把捕捉框锚定在「选中内容旁边」。
+    /// `None` = 取不到（回退到屏幕右下角）。
+    pub anchor: Option<(f32, f32)>,
 }
 
 // ──────────────────────────────────────────────────────────── Windows 实现
@@ -152,6 +155,10 @@ mod imp {
         fn GlobalUnlock(handle: isize) -> i32;
         fn GlobalSize(handle: isize) -> usize;
         fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
+        // 选区/光标坐标：把捕捉框锚定在选中内容旁边（文本插入符矩形为主，鼠标位置回退）。
+        fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GuiThreadInfo) -> i32;
+        fn GetCursorPos(pt: *mut POINT) -> i32;
+        fn GetDpiForSystem() -> u32;
     }
 
     #[repr(C)]
@@ -174,6 +181,26 @@ mod imp {
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    #[repr(C)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    /// `GUITHREADINFO`：取前台线程的插入符矩形（文本选择结束处）。
+    #[repr(C)]
+    struct GuiThreadInfo {
+        cb_size: u32,
+        flags: u32,
+        hwnd_active: isize,
+        hwnd_focus: isize,
+        hwnd_capture: isize,
+        hwnd_menu_owner: isize,
+        hwnd_move_size: isize,
+        hwnd_caret: isize,
+        rc_caret: Rect,
     }
 
     static OUR_HWND: OnceLock<Option<isize>> = OnceLock::new();
@@ -386,6 +413,7 @@ mod imp {
             media: None,
             got_text,
             we_are_foreground,
+            anchor: selection_anchor(),
         }
     }
 
@@ -453,9 +481,51 @@ mod imp {
                 media: Some(dib),
                 got_text: false,
                 we_are_foreground,
+                anchor: selection_anchor(),
             };
         }
         capture_selection()
+    }
+
+    /// 选区/光标的屏幕坐标（逻辑像素），用于把捕捉框锚定在「选中内容旁边」。
+    ///
+    /// 优先取前台线程的插入符矩形（`GUITHREADINFO.rcCaret`，文本选择结束处）；
+    /// 取不到（如浏览器选区无插入符）则回退到鼠标位置（`GetCursorPos`，拖选结束处）。
+    /// 物理像素按系统 DPI 折算成逻辑像素，保证高 DPI 屏上锚点不偏。
+    /// 都取不到则返回 `None`（调用方回退到屏幕右下角）。
+    fn selection_anchor() -> Option<(f32, f32)> {
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd != 0 {
+                let mut pid = 0u32;
+                let tid = GetWindowThreadProcessId(hwnd, &mut pid);
+                if tid != 0 {
+                    let mut info: GuiThreadInfo = std::mem::zeroed();
+                    info.cb_size = std::mem::size_of::<GuiThreadInfo>() as u32;
+                    if GetGUIThreadInfo(tid, &mut info) != 0 {
+                        let r = info.rc_caret;
+                        if r.right > r.left || r.bottom > r.top {
+                            return Some(to_logical(r.left, r.bottom));
+                        }
+                    }
+                }
+            }
+            let mut pt: POINT = std::mem::zeroed();
+            if GetCursorPos(&mut pt) != 0 {
+                return Some(to_logical(pt.x, pt.y));
+            }
+            None
+        }
+    }
+
+    /// 物理像素 → 逻辑像素（按系统 DPI 折算）。
+    fn to_logical(x: i32, y: i32) -> (f32, f32) {
+        let dpi = unsafe { GetDpiForSystem() };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        (
+            (x as f32) * 96.0 / dpi as f32,
+            (y as f32) * 96.0 / dpi as f32,
+        )
     }
 
     // ─────────────────── 屏幕边缘呼吸线 ───────────────────
@@ -673,6 +743,7 @@ mod imp {
             media: None,
             got_text: false,
             we_are_foreground: false,
+            anchor: None,
         }
     }
     pub fn read_clipboard_dib() -> Option<Vec<u8>> {
