@@ -37,7 +37,7 @@ use gpui::{
 use gpui_kit::*;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
@@ -48,7 +48,7 @@ use gpui_kit::assets::{AllAssets, IconName};
 use chrono::{DateTime, Utc};
 
 use emptynotes::card::{
-    Block, Card, CardKind, CardStatus, Link, Provenance, RelationKind, SourceKind,
+    Block, BlockKind, Card, CardKind, CardStatus, Link, Provenance, RelationKind, SourceKind,
 };
 use emptynotes::id::NoteId;
 use emptynotes::storage::json::cards::{load_cards, save_cards};
@@ -113,12 +113,12 @@ impl From<platform::CapturedText> for CaptureDraft {
     }
 }
 
-/// 视图模式：一张卡即界面，但界面连续统上还有两类「卡状表面」——登记册与重映。
+/// 视图模式：一张卡即界面，但界面连续统上还有两类「卡状表面」——整理台与重映。
 #[derive(Clone, Copy, PartialEq)]
 enum ViewMode {
     /// 当前展开的卡片（L4）。
     Card,
-    /// （F4）登记册：关键词稀疏索引，每词至多挂几条卡号。
+    /// （F4）整理台：卡网格 + 关键词稀疏索引，本身即整理界面（L5）。
     Registry,
     /// （F5）重映：今日随机重现的旧卡 / 未出手卡。
     Feed,
@@ -408,6 +408,10 @@ struct AppState {
     strip_window: Option<gpui::WindowHandle<gpui_kit::base::Root>>,
     /// 待处理三问轮播的当前位置（游戏加载提示式，约 2.4s 换一句）。
     tip_index: usize,
+    /// 写作态：当前卡进入长文写作页（多行编辑器），非阅读态。
+    writing: bool,
+    /// 写作态的多行编辑器状态；仅在 `writing == true` 时持有。
+    write_state: Option<gpui::Entity<TextareaState>>,
     /// 纸卡拖拽进行中：Some = 正在书桌上拖当前卡。
     card_drag: Option<CardDrag>,
     /// 每张卡的摆放偏移（相对居中位的 margin 偏移，会话级）——纸卡拖到哪就停在哪。
@@ -478,6 +482,8 @@ impl AppState {
             capture_question_state,
             strip_window: None,
             tip_index: 0,
+            writing: false,
+            write_state: None,
             card_drag: None,
             card_offsets: HashMap::new(),
             popout: None,
@@ -657,6 +663,67 @@ impl AppState {
             self.selected = Some(idx);
             self.record_visit(id.clone());
             self.notify_self(cx);
+        }
+    }
+
+    // ─────────────────── 写作态（Permanent 卡的长文写作页） ───────────────────
+
+    /// 进入写作态：把当前卡的正文（所有 Text 块拼接）灌进多行编辑器，并聚焦。
+    /// 写作页 = 一张 Permanent 卡展开成写作界面（连续统 L4→写作态）；编辑重心从
+    /// 「读一条」变「写一长篇」，但本质仍是同一张卡。
+    fn enter_writing(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(card) = self.current().cloned() else {
+            return;
+        };
+        let seed = card_prose(&card);
+        let ta = cx.new(|cx| TextareaState::new(window, cx));
+        ta.update(cx, |s, cx| {
+            s.set_value(seed, window, cx);
+        });
+        self.write_state = Some(ta.clone());
+        self.writing = true;
+        // 注：焦点交给用户点击进入——`&mut App` 上无 `focus_view`，
+        // 且编辑器点击即聚焦，无需强抢。
+        self.notify_self(cx);
+    }
+
+    /// 退出写作态：把编辑器内容回写当前卡的 Text 块（保留 Quote/Annotation），
+    /// 落盘。`save=false` 时丢弃编辑（取消）。
+    fn exit_writing(&mut self, save: bool, _window: &mut Window, cx: &mut App) {
+        if let (Some(ta), Some(idx)) = (
+            self.write_state.take(),
+            self.selected,
+        ) {
+            if save {
+                let text = ta.read(cx).value().to_string();
+                if let Some(card) = self.cards.get_mut(idx) {
+                    // 正文 = 写作页里写的东西；引用/批注块原样保留。
+                    let mut blocks: Vec<Block> = card
+                        .blocks
+                        .iter()
+                        .filter(|b| !matches!(b.kind, BlockKind::Text))
+                        .cloned()
+                        .collect();
+                    let text = text.trim().to_string();
+                    if !text.is_empty() {
+                        blocks.push(Block::text(text));
+                    }
+                    card.blocks = blocks;
+                    card.updated = Utc::now();
+                    self.persist_cards();
+                }
+            }
+        }
+        self.writing = false;
+        self.notify_self(cx);
+    }
+
+    /// 写作态开关：在「阅读一张卡」与「写这张卡」之间变形。
+    fn toggle_writing(&mut self, window: &mut Window, cx: &mut App) {
+        if self.writing {
+            self.exit_writing(true, window, cx);
+        } else {
+            self.enter_writing(window, cx);
         }
     }
 
@@ -1230,6 +1297,30 @@ fn capture_title(quote: &str) -> String {
     }
 }
 
+/// 卡片正文（写作页的种子文本）：把所有 Text 块用空行拼接。
+/// Quote/Annotation 不计入正文，留给阅读态单独呈现。
+fn card_prose(card: &Card) -> String {
+    card.blocks
+        .iter()
+        .filter(|b| matches!(b.kind, BlockKind::Text))
+        .map(|b| b.content.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// 卡片摘要（整理台迷你卡用）：取第一块有意义的正文/引文，截断成单行提示。
+fn card_snippet(card: &Card) -> String {
+    let first = card
+        .blocks
+        .iter()
+        .find(|b| !b.content.trim().is_empty())
+        .map(|b| b.content.trim())
+        .unwrap_or(card.title.as_str())
+        .to_string();
+    truncate_chars(&first, 56)
+}
+
 /// 按字符数截断（中文友好），超出补省略号。
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -1287,7 +1378,9 @@ impl gpui::Render for RootView {
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "Escape" {
                     esc_entity.update(cx, |state, cx| {
-                        if state.connect.is_some() {
+                        if state.writing {
+                            state.exit_writing(true, window, cx);
+                        } else if state.connect.is_some() {
                             state.cancel_connect(window, cx);
                         } else if state.capture.is_some() {
                             state.cancel_capture(window, cx);
@@ -1401,6 +1494,12 @@ fn render_full_card(
     match state.current() {
         None => render_no_card(cx),
         Some(card) => {
+            // 写作态：同一张卡变形成写作页（多行编辑器），不再渲染阅读态。
+            if state.writing {
+                if let Some(ta) = state.write_state.as_ref() {
+                    return render_writing(&card, ta, state_entity, cx);
+                }
+            }
             let card = card.clone();
             let inlinks = state.inlinks_of(&card);
             // 顺链摸瓜：点卡身的关系芯片 → 跳到目标卡（直链是链接强度序第一条）。
@@ -1495,6 +1594,124 @@ fn render_full_card(
                 )
         }
     }
+}
+
+/// 写作页：当前卡的多行写作态。
+/// 同一张卡从「阅读态」变形为「写作态」——界面连续统上的一次态变；
+/// 行宽纪律 ≤700、衬线正文，编辑器填满、可滚；完成/取消回写或丢弃。
+fn render_writing(
+    card: &Card,
+    ta: &gpui::Entity<TextareaState>,
+    state_entity: &gpui::Entity<AppState>,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let entity_done = state_entity.clone();
+    let entity_cancel = state_entity.clone();
+    let dot = match card.status {
+        CardStatus::Inbox => theme.danger,
+        CardStatus::Organizing => theme.warning,
+        CardStatus::Linked => theme.info,
+        CardStatus::Archived => theme.muted_foreground,
+    };
+    div()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .size_full()
+                .overflow_y_scrollbar()
+                .child(
+                    div()
+                        .w_full()
+                        .min_h_full() // 撑满视口，写作页垂直安全居中
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .px_6()
+                        .py_6()
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(READING_MEASURE))
+                                .my_auto()
+                                .gap(px(12.))
+                                // 锚定：你正在写哪张卡（状态点 + 短 ID + 标题）
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(div().size(px(7.)).rounded_full().bg(dot))
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(short_id(&card.id)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(READING_FONT)
+                                                .text_base()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(card.title.clone()),
+                                        )
+                                        .child(div().flex_1())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("写作中"),
+                                        ),
+                                )
+                                // 写作区：多行编辑器（Textarea），行宽纪律 + 衬线
+                                .child(
+                                    Textarea::new(ta)
+                                        .w_full()
+                                        .min_h(px(360.))
+                                        .flex_1()
+                                        .font_family(READING_FONT)
+                                        .text_lg()
+                                        .line_height(rems(1.75))
+                                        .p(px(16.))
+                                        .rounded(px(10.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.background),
+                                )
+                                // 出口：完成（回写落盘）/ 取消（丢弃）
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("write-done")
+                                                .primary()
+                                                .flex_1()
+                                                .icon(IconName::Check)
+                                                .label("完成写作")
+                                                .on_click(move |_, window, cx| {
+                                                    entity_done.update(cx, |s, cx| {
+                                                        s.exit_writing(true, window, cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("write-cancel")
+                                                .ghost()
+                                                .flex_1()
+                                                .label("取消")
+                                                .on_click(move |_, window, cx| {
+                                                    entity_cancel.update(cx, |s, cx| {
+                                                        s.exit_writing(false, window, cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        ),
+                                ),
+                        ),
+                ),
+        )
 }
 
 /// 「＋连接」入口：点在卡身底部，打开出手回链选择器。
@@ -1749,7 +1966,8 @@ fn capture_card_content(
     }
 }
 
-/// （F4）登记册视图：关键词稀疏索引，每词至多挂几条卡号；点卡号跳卡。
+/// （F4）整理台：一张 Structure 卡全幅展开成整理界面（连续统 L5）。
+/// 卡网格（迷你卡点击跳卡）+ 关键词索引——它本身即界面，不是侧栏/面板。
 fn render_registry(
     state: &AppState,
     state_entity: &gpui::Entity<AppState>,
@@ -1774,95 +1992,196 @@ fn render_registry(
                         .px_6()
                         .py_6()
                         .child(
-                            v_flex()
-                                .w_full()
-                                .max_w(px(READING_MEASURE))
-                                .gap(px(16.))
+                    v_flex()
+                        .w_full()
+                        .max_w(px(960.))
+                        .gap(px(16.))
+                        // 整理台：一张 Structure 卡全幅展开成整理界面（连续统 L5）。
+                        // 它本身即界面，不是侧栏/面板；网格是这张卡「身体」的整理态呈现。
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
                                 .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::List)
-                                                .size_5()
-                                                .text_color(theme.foreground),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(READING_FONT)
-                                                .text_2xl()
-                                                .font_weight(FontWeight::BOLD)
-                                                .child("登记册"),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(MONO_FONT)
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("REGISTRY"),
-                                        ),
+                                    Icon::new(IconName::Layers)
+                                        .size_5()
+                                        .text_color(theme.foreground),
                                 )
                                 .child(
                                     div()
+                                        .font_family(READING_FONT)
+                                        .text_2xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child("整理台"),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT)
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("关键词稀疏索引 · 每词至多挂几条卡号 · 点卡号跳卡"),
+                                        .child("DESK"),
                                 )
-                                .when(entries.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("给卡片打标签，这里会自动织成索引。"),
-                                    )
-                                })
-                                .children(entries.into_iter().map(|(term, ids)| {
-                                    let term_entity = entity.clone();
-                                    v_flex()
-                                        .gap_1()
-                                        .py_2()
-                                        .border_b_1()
-                                        .border_color(theme.border)
-                                        .child(
-                                            div()
-                                                .font_family(MONO_FONT)
-                                                .text_sm()
-                                                .text_color(theme.foreground)
-                                                .child(format!("{}  ·  {} 条", term, ids.len())),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .flex_wrap()
-                                                .gap_1()
-                                                .children(ids.into_iter().enumerate().map(
-                                                    move |(i, id)| {
-                                                        let cid = id.clone();
-                                                        let jump = term_entity.clone();
+                                .child(div().flex_1())
+                                .child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("{} 张", state.cards.len())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("点任意卡跳过去 · 沿 strand 顺链摸瓜 · 拖出书桌即独立成卡"),
+                        )
+                        // 卡网格：每张卡一个迷你卡（状态点 + 短 ID + 标题 + 摘要），点击跳卡。
+                        .when(state.cards.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("还没有卡片——先去别处选中文字按 ⌥⇧C 吸气一张。"),
+                            )
+                        })
+                        .when(!state.cards.is_empty(), |this| {
+                            this.child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .children(state.cards.iter().map(|card| {
+                                        let cid = card.id.clone();
+                                        let cid_label = short_id(&cid);
+                                        let jump = entity.clone();
+                                        let dot = match card.status {
+                                            CardStatus::Inbox => theme.danger,
+                                            CardStatus::Organizing => theme.warning,
+                                            CardStatus::Linked => theme.info,
+                                            CardStatus::Archived => theme.muted_foreground,
+                                        };
+                                        v_flex()
+                                            .id(format!("desk-card-{}", cid_label))
+                                            .w(px(220.))
+                                            .h(px(140.))
+                                            .gap(px(6.))
+                                            .p(px(12.))
+                                            .rounded(px(10.))
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.background)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(|this| {
+                                                this.border_color(theme.link)
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                jump.update(cx, |state, cx| {
+                                                    state.jump_to(&cid, cx);
+                                                });
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div().size(px(7.)).rounded_full().bg(dot),
+                                                    )
+                                                    .child(
                                                         div()
-                                                            .id(format!("reg-chip-{}-{}", i, short_id(&cid)))
-                                                            .px_2()
-                                                            .py(px(3.))
-                                                            .rounded(px(4.))
-                                                            .border_1()
-                                                            .border_color(theme.border)
+                                                            .font_family(MONO_FONT)
                                                             .text_xs()
                                                             .text_color(theme.muted_foreground)
-                                                            .cursor(CursorStyle::PointingHand)
-                                                            .hover(|this| {
-                                                                this.border_color(theme.link)
-                                                                    .text_color(theme.link)
-                                                            })
-                                                            .child(short_id(&cid))
-                                                            .on_click(move |_, _, cx| {
-                                                                jump.update(cx, |state, cx| {
-                                                                    state.jump_to(&cid, cx);
-                                                                });
-                                                            })
-                                                    },
-                                                )),
-                                        )
-                                })),
-                        ),
+                                                            .child(cid_label),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(READING_FONT)
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .line_clamp(2)
+                                                    .child(card.title.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .line_clamp(3)
+                                                    .child(card_snippet(card)),
+                                            )
+                                    }))
+                            )
+                        })
+                        // 关键词索引：沿用登记册的稀疏索引（每词至多挂几条卡号）。
+                        .when(!entries.is_empty(), |this| {
+                            this.child(
+                                v_flex()
+                                    .gap(px(4.))
+                                    .pt(px(8.))
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("索引 · INDEX"),
+                                    )
+                                    .children(entries.into_iter().map(|(term, ids)| {
+                                        let term_entity = entity.clone();
+                                        v_flex()
+                                            .gap_1()
+                                            .py_2()
+                                            .border_t_1()
+                                            .border_color(theme.border)
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_sm()
+                                                    .text_color(theme.foreground)
+                                                    .child(format!(
+                                                        "{}  ·  {} 条",
+                                                        term,
+                                                        ids.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_wrap()
+                                                    .gap_1()
+                                                    .children(ids.into_iter().enumerate().map(
+                                                        move |(i, id)| {
+                                                            let cid = id.clone();
+                                                            let jump = term_entity.clone();
+                                                            div()
+                                                                .id(format!(
+                                                                    "reg-chip-{}-{}",
+                                                                    i,
+                                                                    short_id(&cid)
+                                                                ))
+                                                                .px_2()
+                                                                .py(px(3.))
+                                                                .rounded(px(4.))
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .cursor(CursorStyle::PointingHand)
+                                                                .hover(|this| {
+                                                                    this.border_color(theme.link)
+                                                                        .text_color(theme.link)
+                                                                })
+                                                                .child(short_id(&cid))
+                                                                .on_click(move |_, _, cx| {
+                                                                    jump.update(cx, |state, cx| {
+                                                                        state.jump_to(&cid, cx);
+                                                                    });
+                                                                })
+                                                        },
+                                                    )),
+                                            )
+                                    })),
+                            )
+                        }),
+                    ),
                 ),
         )
 }
@@ -2174,7 +2493,7 @@ fn render_title_bar(state: &AppState, cx: &App) -> impl gpui::IntoElement {
         ViewMode::Card => state
             .current()
             .map(|c| format!("{} · {}", short_id(&c.id), c.title.clone())),
-        ViewMode::Registry => Some("登记册 · REGISTRY".to_string()),
+        ViewMode::Registry => Some("整理台 · DESK".to_string()),
         ViewMode::Feed => Some("今日重映 · TODAY".to_string()),
     }
     .unwrap_or_else(|| "空".to_string());
@@ -2219,7 +2538,7 @@ fn render_title_bar(state: &AppState, cx: &App) -> impl gpui::IntoElement {
                         })
                         .when(state.view != ViewMode::Card, |this| {
                             this.child(match state.view {
-                                ViewMode::Registry => "登记册".to_string(),
+                                ViewMode::Registry => "整理台".to_string(),
                                 ViewMode::Feed => "重映".to_string(),
                                 ViewMode::Card => "".to_string(),
                             })
@@ -2358,12 +2677,13 @@ fn render_toolbar(
     let theme = cx.theme();
     let entity_reg = state_entity.clone();
     let entity_feed = state_entity.clone();
+    let entity_write = state_entity.clone();
     let entity_back = state_entity.clone();
     let entity_fwd = state_entity.clone();
     let reg_label = if matches!(state.view, ViewMode::Registry) {
-        "退出登记册"
+        "退出整理台"
     } else {
-        "登记册"
+        "整理台"
     };
     let can_back = state.history_cursor > 0;
     let can_fwd = state.history_cursor + 1 < state.history.len();
@@ -2379,7 +2699,7 @@ fn render_toolbar(
         .child(
             Button::new("tool-registry")
                 .ghost()
-                .icon(IconName::List)
+                .icon(IconName::LayoutGrid)
                 .label(reg_label)
                 .on_click(move |_, _, cx| {
                     entity_reg.update(cx, |state, cx| {
@@ -2399,6 +2719,25 @@ fn render_toolbar(
                 .label("重映")
                 .on_click(move |_, window, cx| {
                     entity_feed.update(cx, |state, cx| state.open_feed(window, cx));
+                }),
+        )
+        // 写作态开关：当前卡在阅读态 ↔ 写作页之间变形（仅当确实有一张卡时）。
+        .child(
+            Button::new("tool-write")
+                .ghost()
+                .icon(if state.writing {
+                    IconName::Check
+                } else {
+                    IconName::PenLine
+                })
+                .label(if state.writing {
+                    "完成写作"
+                } else {
+                    "写作"
+                })
+                .disabled(state.current().is_none())
+                .on_click(move |_, window, cx| {
+                    entity_write.update(cx, |state, cx| state.toggle_writing(window, cx));
                 }),
         )
         .child(div().flex_1())
