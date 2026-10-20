@@ -28,10 +28,6 @@ pub struct CapturedText {
     pub media: Option<Vec<u8>>,
     /// 是否捕到了新文字（与捕前剪贴板不同）。
     pub got_text: bool,
-    /// 捕捉发生时前台是不是 EmptyNotes 自己。
-    /// 是 → 纸条可以直接在应用里浮出（请补一句自己的话）；
-    /// 否（用户在读书）→ 静默吸气落盘，只用屏幕边缘呼吸线回一声，绝不抢前台。
-    pub we_are_foreground: bool,
     /// 选区/光标的屏幕坐标（逻辑像素），用于把捕捉框锚定在「选中内容旁边」。
     /// `None` = 取不到（回退到屏幕右下角）。
     pub anchor: Option<(f32, f32)>,
@@ -253,44 +249,6 @@ mod imp {
         }
     }
 
-    /// 按窗口标题片段找本进程的窗口 HWND（悬浮卡窗标题带唯一短 ID，拖拽时定位用）。
-    /// 不缓存：弹卡窗随开随关，缓存会很快失真。
-    pub fn hwnd_by_title_contains(fragment: &str) -> Option<isize> {
-        let mut ctx: (Vec<u16>, Option<isize>) = (fragment.encode_utf16().collect(), None);
-        unsafe extern "system" fn probe(hwnd: isize, ctx: isize) -> i32 {
-            unsafe {
-                let state = &mut *(ctx as *mut (Vec<u16>, Option<isize>));
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(hwnd, &mut pid);
-                if pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 {
-                    let mut buf = [0u16; 256];
-                    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256);
-                    if n > 0 {
-                        let hay = String::from_utf16_lossy(&buf[..n as usize]);
-                        let needle = String::from_utf16_lossy(&state.0);
-                        if hay.contains(&needle) {
-                            state.1 = Some(hwnd);
-                            return 0;
-                        }
-                    }
-                }
-            }
-            1
-        }
-        let ctx_ptr = &mut ctx as *mut (Vec<u16>, Option<isize>) as isize;
-        unsafe { EnumWindows(Some(probe), ctx_ptr) };
-        ctx.1
-    }
-
-    /// 前台窗口是不是我们自己（主界面就在眼前 → 纸条可以直接弹；
-    /// 用户在读书 → 静默吸气，绝不抢前台）。
-    pub fn is_our_window_foreground() -> bool {
-        match (our_hwnd(), unsafe { GetForegroundWindow() }) {
-            (Some(ours), fg) if fg != 0 => ours == fg,
-            _ => false,
-        }
-    }
-
     /// 读系统剪贴板文本（CF_UNICODETEXT）。
     pub fn read_clipboard_text() -> Option<String> {
         unsafe {
@@ -426,7 +384,6 @@ mod imp {
     /// 完整捕捉流程：先记前台窗口 → 等 Alt/Shift 松开 → Ctrl+C → 轮询等剪贴板
     /// 更新 → 与捕前内容对比。与捕前相同（没选中新东西）则 `got_text = false`。
     pub fn capture_selection() -> CapturedText {
-        let we_are_foreground = is_our_window_foreground();
         let (app, window_title) = foreground_window();
         let before = read_clipboard_text();
         wait_modifiers_released(MOD_RELEASE_TIMEOUT);
@@ -447,7 +404,6 @@ mod imp {
             location: foreground_location(),
             media: None,
             got_text,
-            we_are_foreground,
             anchor: selection_anchor(),
         }
     }
@@ -505,7 +461,6 @@ mod imp {
 
     /// 截图热键流程：剪贴板里有图像就返回 DIB；否则回退为选中文字捕获。
     pub fn capture_screenshot() -> CapturedText {
-        let we_are_foreground = is_our_window_foreground();
         if let Some(dib) = read_clipboard_dib() {
             let (app, window_title) = foreground_window();
             return CapturedText {
@@ -515,7 +470,6 @@ mod imp {
                 location: foreground_location(),
                 media: Some(dib),
                 got_text: false,
-                we_are_foreground,
                 anchor: selection_anchor(),
             };
         }
@@ -783,7 +737,6 @@ mod imp {
             location: None,
             media: None,
             got_text: false,
-            we_are_foreground: false,
             anchor: None,
         }
     }
