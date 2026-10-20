@@ -1392,16 +1392,16 @@ impl gpui::Render for RootView {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .p(px(2.)) // 书桌留白压到最窄：纸卡几乎贴满窗口，只留一圈极细描边感
+                    .p(px(8.)) // 书桌留白：大卡不贴窗口边——露出桌沿+投影，整窗才读得出「一张大卡摆在桌上」
                     .child(
                         v_flex()
                             .size_full()
                             .rounded(px(12.))
                             .border_1()
                             .border_color(theme.border)
-                            .bg(theme.background) // 纸卡表面
+                            .bg(theme.background) // 界面卡壳：一张卡的全幅展开态（卡头=标题栏/卡身/卡脚+工具栏）
                             .overflow_hidden()
-                            .shadow_sm()
+                            .shadow_md()
                             // 卡头：品牌 + ID 面包屑 + 窗口控件（也是拖拽区）
                             .child(render_title_bar(&state, cx))
                             // 卡身：随视图模式切换（卡片 / 登记册 / 重映）
