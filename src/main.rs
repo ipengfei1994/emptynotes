@@ -404,6 +404,13 @@ struct AppState {
     feed_state_path: PathBuf,
     /// 「写一句自己的话 / 连接（可选）」输入框状态。
     capture_question_state: gpui::Entity<InputState>,
+    /// 落卡仪式：「为什么挂到它」——一句话理由，落进 `Link.why`。
+    /// 挂靠时必填：裸链（只连不说为什么）在创建时就被拦住（F3 纪律前移）。
+    capture_why_state: gpui::Entity<InputState>,
+    /// 落卡仪式的落点：true = 挂到当前卡（延伸边），false = 另起一张（新根）。
+    capture_attach: bool,
+    /// 整理台搜索框（按标题 / 正文 / 出处实时过滤）。
+    registry_query_state: gpui::Entity<InputState>,
     /// 阅读场景的悬浮捕捉卡窗口（`WindowKind::PopUp`，不抢焦点）。None = 未开。
     strip_window: Option<gpui::WindowHandle<gpui_kit::base::Root>>,
     /// 待处理三问轮播的当前位置（游戏加载提示式，约 2.4s 换一句）。
@@ -412,6 +419,8 @@ struct AppState {
     writing: bool,
     /// 写作态的多行编辑器状态；仅在 `writing == true` 时持有。
     write_state: Option<gpui::Entity<TextareaState>>,
+    /// 写作态的标题输入（一卡一念：标题就是一个想法）。
+    write_title_state: Option<gpui::Entity<InputState>>,
     /// 纸卡拖拽进行中：Some = 正在书桌上拖当前卡。
     card_drag: Option<CardDrag>,
     /// 每张卡的摆放偏移（相对居中位的 margin 偏移，会话级）——纸卡拖到哪就停在哪。
@@ -456,8 +465,21 @@ impl AppState {
 
         let capture_question_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("写一句自己的话 / 连接（可选）"));
+        let capture_why_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("为什么挂到它（一句话，必填）"));
+        let registry_query_state =
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选：标题 / 正文 / 出处…"));
+
+        // InputState 只通知自己，依赖它的视图（整理台网格 / 出手回链候选 / 落卡 why 校验）
+        // 不会重渲染——把输入变化转发成 AppState 的通知，筛选才是实时的。
+        cx.observe(&registry_query_state, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe(&capture_why_state, |_, _, cx| cx.notify())
+            .detach();
         let connect_query_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选卡片…"));
+        cx.observe(&connect_query_state, |_, _, cx| cx.notify())
+            .detach();
 
         let feed_state_path = cards_path
             .parent()
@@ -480,10 +502,15 @@ impl AppState {
             feed_state,
             feed_state_path,
             capture_question_state,
+            capture_why_state,
+            // 默认「挂到当前卡」：顺着读的脉络落卡是卢曼式姿态；没有当前卡时自然是新根。
+            capture_attach: true,
+            registry_query_state,
             strip_window: None,
             tip_index: 0,
             writing: false,
             write_state: None,
+            write_title_state: None,
             card_drag: None,
             card_offsets: HashMap::new(),
             popout: None,
@@ -598,8 +625,8 @@ impl AppState {
                                             })
                                             .unwrap_or(false);
                                     if expired {
-                                        // 悬浮卡开了 15 秒还没确认 → 自动存为菩提。
-                                        state.confirm_capture(false, window, cx);
+                                        // 悬浮卡开了 15 秒还没确认 → 自动裸存（未经仪式，进待处理等重映）。
+                                        state.confirm_capture(None, window, cx);
                                         let handle = state.strip_window.take();
                                         cx.notify();
                                         Some(handle)
@@ -668,6 +695,88 @@ impl AppState {
 
     // ─────────────────── 写作态（Permanent 卡的长文写作页） ───────────────────
 
+    /// 整理台搜索：当前查询串（空 = 全部）。
+    fn registry_query(&self, cx: &App) -> String {
+        self.registry_query_state.read(cx).value().trim().to_string()
+    }
+
+    /// 整理台搜索：命中的卡（标题 / 正文块 / 出处 任一含查询串，不区分大小写）。
+    fn filtered_cards(&self, cx: &App) -> Vec<&Card> {
+        let q = self.registry_query(cx);
+        if q.is_empty() {
+            return self.cards.iter().collect();
+        }
+        let q = q.to_lowercase();
+        self.cards
+            .iter()
+            .filter(|c| {
+                if c.title.to_lowercase().contains(&q) {
+                    return true;
+                }
+                if c.blocks
+                    .iter()
+                    .any(|b| b.content.to_lowercase().contains(&q))
+                {
+                    return true;
+                }
+                let p = &c.provenance;
+                [&p.title, &p.app, &p.window, &p.location]
+                    .iter()
+                    .filter_map(|o| o.as_ref())
+                    .any(|s| s.to_lowercase().contains(&q))
+            })
+            .collect()
+    }
+
+    /// 手动建卡：不靠 ⌥⇧C 也能开一张新纸——空卡落盘并直接进入写作态。
+    /// 出处记为「手记」（无外部来源），类型 Permanent：写出来的东西就是成品，不是种子。
+    fn new_card(&mut self, window: &mut Window, cx: &mut App) {
+        let now = Utc::now();
+        let id = NoteId::Timestamp(now.format("%Y%m%d%H%M%S").to_string());
+        let card = Card::new(
+            id,
+            CardKind::Permanent,
+            "",
+            Provenance {
+                source_kind: SourceKind::Manual,
+                title: None,
+                url: None,
+                app: None,
+                window: None,
+                location: None,
+                media_path: None,
+                captured_at: now,
+            },
+            now,
+        );
+        self.cards.insert(0, card);
+        self.selected = Some(0);
+        self.view = ViewMode::Card;
+        self.persist_cards();
+        self.enter_writing(window, cx);
+        if let Some(id) = self.current().map(|c| c.id.clone()) {
+            self.record_visit(id);
+        }
+    }
+
+    /// 推进卡片状态（呼吸：Inbox → Organizing → Linked → Archived → Inbox 循环）。
+    fn cycle_status(&mut self, cx: &mut App) {
+        let Some(idx) = self.selected else {
+            return;
+        };
+        if let Some(card) = self.cards.get_mut(idx) {
+            card.status = match card.status {
+                CardStatus::Inbox => CardStatus::Organizing,
+                CardStatus::Organizing => CardStatus::Linked,
+                CardStatus::Linked => CardStatus::Archived,
+                CardStatus::Archived => CardStatus::Inbox,
+            };
+            card.updated = Utc::now();
+            self.persist_cards();
+        }
+        self.notify_self(cx);
+    }
+
     /// 进入写作态：把当前卡的正文（所有 Text 块拼接）灌进多行编辑器，并聚焦。
     /// 写作页 = 一张 Permanent 卡展开成写作界面（连续统 L4→写作态）；编辑重心从
     /// 「读一条」变「写一长篇」，但本质仍是同一张卡。
@@ -680,7 +789,14 @@ impl AppState {
         ta.update(cx, |s, cx| {
             s.set_value(seed, window, cx);
         });
+        let title_state = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("标题 = 一个想法（一卡一念）")
+        });
+        title_state.update(cx, |s, cx| {
+            s.set_value(card.title.clone(), window, cx);
+        });
         self.write_state = Some(ta.clone());
+        self.write_title_state = Some(title_state);
         self.writing = true;
         // 注：焦点交给用户点击进入——`&mut App` 上无 `focus_view`，
         // 且编辑器点击即聚焦，无需强抢。
@@ -690,13 +806,16 @@ impl AppState {
     /// 退出写作态：把编辑器内容回写当前卡的 Text 块（保留 Quote/Annotation），
     /// 落盘。`save=false` 时丢弃编辑（取消）。
     fn exit_writing(&mut self, save: bool, _window: &mut Window, cx: &mut App) {
-        if let (Some(ta), Some(idx)) = (
+        if let (Some(ta), Some(title_state), Some(idx)) = (
             self.write_state.take(),
+            self.write_title_state.take(),
             self.selected,
         ) {
             if save {
                 let text = ta.read(cx).value().to_string();
+                let title = title_state.read(cx).value().to_string();
                 if let Some(card) = self.cards.get_mut(idx) {
+                    card.title = title.trim().to_string();
                     // 正文 = 写作页里写的东西；引用/批注块原样保留。
                     let mut blocks: Vec<Block> = card
                         .blocks
@@ -890,18 +1009,38 @@ impl AppState {
     /// 取消捕捉：丢弃草稿，清空输入。
     fn cancel_capture(&mut self, window: &mut Window, cx: &mut App) {
         self.capture = None;
+        self.capture_attach = true;
         self.capture_question_state
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.capture_why_state
             .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
     /// 确认捕捉：建一张卡（菩提的种子）并落盘。
-    /// `attach` = 同时挂一条「延伸」边到当前卡（引用，不复制）。
-    fn confirm_capture(&mut self, attach: bool, window: &mut Window, cx: &mut App) {
+    ///
+    /// 落卡仪式：先定落点（挂到当前卡 / 另起一张），挂靠时必须说一句「为什么」——
+    /// 空理由的裸链在创建时就被拦住，而不是事后清理。
+    /// `attach` = 落点：`Some(true)` 挂到当前卡、`Some(false)` 另起一张、
+    /// `None` = 未经过仪式的自动落卡（悬浮卡超时）→ 强制裸存，进待处理等重映推回。
+    fn confirm_capture(&mut self, attach: Option<bool>, window: &mut Window, cx: &mut App) {
         let Some(draft) = self.capture.take() else {
             return;
         };
         let question = self.capture_question_state.read(cx).value().to_string();
         let question = question.trim().to_string();
+        let why_raw = self.capture_why_state.read(cx).value().to_string();
+        let why = why_raw.trim().to_string();
+        let attach = match attach {
+            // 只有真有当前卡才谈得上挂靠；否则自然落为新根。
+            Some(true) => self.current().is_some(),
+            Some(false) => false,
+            None => false,
+        };
+        // 裸链拦截：挂靠却说不出为什么 → 不落卡，回到纸条继续写。
+        if attach && why.is_empty() {
+            self.notify_self(cx);
+            return;
+        }
         let now = Utc::now();
         let id = NoteId::Timestamp(now.format("%Y%m%d%H%M%S").to_string());
 
@@ -969,15 +1108,20 @@ impl AppState {
                 card.links.push(Link {
                     to: cur.id.clone(),
                     rel: RelationKind::Extend,
-                    why: Some("捕获时挂靠".into()),
+                    why: Some(why.clone()),
                 });
+                // 挂了爹就不再是无处安放的待处理：进「整理中」。
+                card.status = CardStatus::Organizing;
             }
         }
 
         self.cards.insert(0, card);
         self.selected = Some(0);
         self.persist_cards();
+        self.capture_attach = true;
         self.capture_question_state
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.capture_why_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         if let Some(id) = self.current().map(|c| c.id.clone()) {
             self.record_visit(id);
@@ -1497,7 +1641,13 @@ fn render_full_card(
             // 写作态：同一张卡变形成写作页（多行编辑器），不再渲染阅读态。
             if state.writing {
                 if let Some(ta) = state.write_state.as_ref() {
-                    return render_writing(&card, ta, state_entity, cx);
+                    return render_writing(
+                        &card,
+                        ta,
+                        state.write_title_state.as_ref(),
+                        state_entity,
+                        cx,
+                    );
                 }
             }
             let card = card.clone();
@@ -1602,12 +1752,14 @@ fn render_full_card(
 fn render_writing(
     card: &Card,
     ta: &gpui::Entity<TextareaState>,
+    title_state: Option<&gpui::Entity<InputState>>,
     state_entity: &gpui::Entity<AppState>,
     cx: &App,
 ) -> Div {
     let theme = cx.theme();
     let entity_done = state_entity.clone();
     let entity_cancel = state_entity.clone();
+    let entity_status = state_entity.clone();
     let dot = match card.status {
         CardStatus::Inbox => theme.danger,
         CardStatus::Organizing => theme.warning,
@@ -1636,12 +1788,24 @@ fn render_writing(
                                 .max_w(px(READING_MEASURE))
                                 .my_auto()
                                 .gap(px(12.))
-                                // 锚定：你正在写哪张卡（状态点 + 短 ID + 标题）
+                                // 锚定：你正在写哪张卡（状态点可点切状态 + 短 ID + 标题可写）
                                 .child(
                                     h_flex()
                                         .items_center()
                                         .gap_2()
-                                        .child(div().size(px(7.)).rounded_full().bg(dot))
+                                        .child(
+                                            div()
+                                                .id("write-status")
+                                                .size(px(7.))
+                                                .rounded_full()
+                                                .bg(dot)
+                                                .cursor(CursorStyle::PointingHand)
+                                                .on_click(move |_, _, cx| {
+                                                    entity_status.update(cx, |s, cx| {
+                                                        s.cycle_status(cx);
+                                                    });
+                                                }),
+                                        )
                                         .child(
                                             div()
                                                 .font_family(MONO_FONT)
@@ -1651,12 +1815,29 @@ fn render_writing(
                                         )
                                         .child(
                                             div()
-                                                .font_family(READING_FONT)
-                                                .text_base()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(card.title.clone()),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .when_some(title_state, |this, ts| {
+                                                    this.child(
+                                                        Input::new(ts).id("write-title").w_full(),
+                                                    )
+                                                })
+                                                .when(title_state.is_none(), |this| {
+                                                    this.child(
+                                                        div()
+                                                            .font_family(READING_FONT)
+                                                            .text_base()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(card.title.clone()),
+                                                    )
+                                                }),
                                         )
-                                        .child(div().flex_1())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(card.status.label().to_string()),
+                                        )
                                         .child(
                                             div()
                                                 .text_xs()
@@ -1792,11 +1973,18 @@ fn capture_card_content(
     let theme = cx.theme();
     let ink = cinnabar(theme);
     let entity_save = state_entity.clone();
-    let entity_attach = state_entity.clone();
+    let entity_save_close = state_entity.clone();
+    let entity_target_attach = state_entity.clone();
+    let entity_target_new = state_entity.clone();
     let entity_cancel = state_entity.clone();
-    let attach_label = match state.current() {
+    // 落卡仪式：挂靠必须有「为什么」，否则主按钮禁用（裸链在创建时就被拦住）。
+    let why_now = state.capture_why_state.read(cx).value().to_string();
+    let has_host = state.current().is_some();
+    let attach = state.capture_attach && has_host;
+    let can_save = !attach || !why_now.trim().is_empty();
+    let main_label = match state.current() {
         Some(c) => format!("挂到 {}", short_id(&c.id)),
-        None => "挂到当前卡".to_string(),
+        None => "落卡".to_string(),
     };
     let mut provenance_parts: Vec<String> = Vec::new();
     if let Some(app) = &draft.app {
@@ -1810,43 +1998,84 @@ fn capture_card_content(
         provenance_parts.push("含出处坐标".to_string());
     }
 
-    // 出口按钮（恒定在底部，不被引文挤出——修「没有保存按钮」）。
-    let footer = h_flex()
+    // 落点选择（仪式第一问：这是谁的孩子？）——挂靠选中时描边转朱砂。
+    let target_row = h_flex()
         .gap_2()
+        .when(has_host, |this| {
+            this.child(
+                div()
+                    .id("capture-target-attach")
+                    .px_2()
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if attach { ink } else { theme.border })
+                    .text_xs()
+                    .text_color(if attach { ink } else { theme.muted_foreground })
+                    .cursor(CursorStyle::PointingHand)
+                    .child("挂到这张卡")
+                    .on_click(move |_, _, cx| {
+                        entity_target_attach.update(cx, |s, cx| {
+                            s.capture_attach = true;
+                            cx.notify();
+                        });
+                    }),
+            )
+        })
+        .child(
+            div()
+                .id("capture-target-new")
+                .px_2()
+                .py(px(3.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(if attach { theme.border } else { ink })
+                .text_xs()
+                .text_color(if attach { theme.muted_foreground } else { ink })
+                .cursor(CursorStyle::PointingHand)
+                .child("另起一张")
+                .on_click(move |_, _, cx| {
+                    entity_target_new.update(cx, |s, cx| {
+                        s.capture_attach = false;
+                        cx.notify();
+                    });
+                }),
+        );
+
+    // 出口按钮（恒定在底部，不被引文挤出——修「没有保存按钮」）。
+    let footer = v_flex()
+        .gap_2()
+        .child(target_row)
         .child(
             Button::new("capture-save")
                 .primary()
-                .flex_1()
+                .w_full()
                 .icon(IconName::Check)
-                .label("存为菩提")
+                .label(if attach { main_label } else { "另起一张".to_string() })
+                .disabled(!can_save)
                 .on_click(move |_, window, cx| {
                     entity_save.update(cx, |s, cx| {
-                        s.confirm_capture(false, window, cx);
-                        s.strip_window = None;
+                        let attach = s.capture_attach && s.current().is_some();
+                        s.confirm_capture(Some(attach), window, cx);
+                        // 裸链被拦时卡片还在（capture 未清），窗口不能关。
+                        if s.capture.is_none() {
+                            s.strip_window = None;
+                        }
                         cx.notify();
                     });
-                    if floating {
+                    if floating && entity_save_close.read(cx).capture.is_none() {
                         window.remove_window();
                     }
                 }),
         )
-        .child(
-            Button::new("capture-attach")
-                .ghost()
-                .flex_1()
-                .icon(IconName::Link2)
-                .label(attach_label)
-                .on_click(move |_, window, cx| {
-                    entity_attach.update(cx, |s, cx| {
-                        s.confirm_capture(true, window, cx);
-                        s.strip_window = None;
-                        cx.notify();
-                    });
-                    if floating {
-                        window.remove_window();
-                    }
-                }),
-        );
+        .when(attach && why_now.trim().is_empty(), |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(ink)
+                    .child("先说一句为什么挂到它——裸链不落卡"),
+            )
+        });
 
     // 卡头：状态点 + ID 面包屑（与 CardView::full 同一语言）+ 取消。
     // 这是「一张正在生成的卡」，头是卡头，不是窗口刊头——把非卡元素收编回卡片。
@@ -1946,7 +2175,11 @@ fn capture_card_content(
                 .p(px(14.))
                 .child(quote_block)
                 .child(provenance)
-                .child(note_input),
+                .child(note_input)
+                // 仪式第二问：挂靠时必填「为什么」——连接语义在诞生瞬间写死，不留到以后补。
+                .when(attach, |this| {
+                    this.child(Input::new(&state.capture_why_state).id("capture-why").w_full())
+                }),
         )
         .child(footer.p(px(14.)));
 
@@ -1976,6 +2209,10 @@ fn render_registry(
     let theme = cx.theme();
     let entries = state.registry_entries();
     let entity = state_entity.clone();
+    // 搜索：命中的卡（空查询 = 全部）。计数跟着过滤结果走。
+    let shown = state.filtered_cards(cx);
+    let querying = !state.registry_query(cx).is_empty();
+    let shown_count = shown.len();
 
     div()
         .flex_1()
@@ -2027,30 +2264,44 @@ fn render_registry(
                                         .font_family(MONO_FONT)
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("{} 张", state.cards.len())),
+                                        .child(if querying {
+                                            format!("命中 {} / {}", shown_count, state.cards.len())
+                                        } else {
+                                            format!("{} 张", state.cards.len())
+                                        }),
                                 ),
                         )
+                        // 搜索框：标题 / 正文 / 出处实时过滤（电脑原生的索引，不必靠编号）。
+                        .child(Input::new(&state.registry_query_state).id("registry-query").w_full())
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
                                 .child("点任意卡跳过去 · 沿 strand 顺链摸瓜 · 拖出书桌即独立成卡"),
                         )
-                        // 卡网格：每张卡一个迷你卡（状态点 + 短 ID + 标题 + 摘要），点击跳卡。
+                        // 空态：真的没卡，或搜了但没命中。
                         .when(state.cards.is_empty(), |this| {
                             this.child(
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child("还没有卡片——先去别处选中文字按 ⌥⇧C 吸气一张。"),
+                                    .child("还没有卡片——点「新卡」写一张，或去别处选中文字按 ⌥⇧C。"),
                             )
                         })
-                        .when(!state.cards.is_empty(), |this| {
+                        .when(!state.cards.is_empty() && shown_count == 0, |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("没有命中的卡片——换个词试试。"),
+                            )
+                        })
+                        .when(shown_count > 0, |this| {
                             this.child(
                                 h_flex()
                                     .flex_wrap()
                                     .gap_3()
-                                    .children(state.cards.iter().map(|card| {
+                                    .children(shown.iter().map(|card| {
                                         let cid = card.id.clone();
                                         let cid_label = short_id(&cid);
                                         let jump = entity.clone();
@@ -2685,6 +2936,7 @@ fn render_toolbar(
     } else {
         "整理台"
     };
+    let entity_new = state_entity.clone();
     let can_back = state.history_cursor > 0;
     let can_fwd = state.history_cursor + 1 < state.history.len();
     h_flex()
@@ -2741,6 +2993,16 @@ fn render_toolbar(
                 }),
         )
         .child(div().flex_1())
+        // 手动建卡：不靠热键也能开一张新纸（进写作态）。
+        .child(
+            Button::new("tool-new")
+                .ghost()
+                .icon(IconName::Plus)
+                .label("新卡")
+                .on_click(move |_, window, cx| {
+                    entity_new.update(cx, |state, cx| state.new_card(window, cx));
+                }),
+        )
         .child(
             Button::new("tool-back")
                 .ghost()
