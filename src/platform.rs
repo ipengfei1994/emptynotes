@@ -240,11 +240,46 @@ mod imp {
     /// PostMessage 把模态循环推迟到回调结束、借用释放之后，安全。
     pub fn begin_window_drag() {
         if let Some(hwnd) = our_hwnd() {
-            unsafe {
-                ReleaseCapture();
-                PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
-            }
+            begin_window_drag_hwnd(hwnd);
         }
+    }
+
+    /// 对任意本进程窗口发起系统拖拽（悬浮卡窗的把手用）。
+    /// 同 `begin_window_drag`：必须 PostMessage，理由同上（借用期内不得进模态循环）。
+    pub fn begin_window_drag_hwnd(hwnd: isize) {
+        unsafe {
+            ReleaseCapture();
+            PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
+    }
+
+    /// 按窗口标题片段找本进程的窗口 HWND（悬浮卡窗标题带唯一短 ID，拖拽时定位用）。
+    /// 不缓存：弹卡窗随开随关，缓存会很快失真。
+    pub fn hwnd_by_title_contains(fragment: &str) -> Option<isize> {
+        let mut ctx: (Vec<u16>, Option<isize>) = (fragment.encode_utf16().collect(), None);
+        unsafe extern "system" fn probe(hwnd: isize, ctx: isize) -> i32 {
+            unsafe {
+                let state = &mut *(ctx as *mut (Vec<u16>, Option<isize>));
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, &mut pid);
+                if pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 {
+                    let mut buf = [0u16; 256];
+                    let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256);
+                    if n > 0 {
+                        let hay = String::from_utf16_lossy(&buf[..n as usize]);
+                        let needle = String::from_utf16_lossy(&state.0);
+                        if hay.contains(&needle) {
+                            state.1 = Some(hwnd);
+                            return 0;
+                        }
+                    }
+                }
+            }
+            1
+        }
+        let ctx_ptr = &mut ctx as *mut (Vec<u16>, Option<isize>) as isize;
+        unsafe { EnumWindows(Some(probe), ctx_ptr) };
+        ctx.1
     }
 
     /// 前台窗口是不是我们自己（主界面就在眼前 → 纸条可以直接弹；
@@ -726,6 +761,12 @@ mod imp {
         None
     }
     pub fn begin_window_drag() {}
+
+    pub fn begin_window_drag_hwnd(_hwnd: isize) {}
+
+    pub fn hwnd_by_title_contains(_fragment: &str) -> Option<isize> {
+        None
+    }
     pub fn is_our_window_foreground() -> bool {
         false
     }

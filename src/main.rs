@@ -23,16 +23,16 @@
 mod platform;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    point, size, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, Render, Stateful, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowKind,
+    point, px, size, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Stateful,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
 };
 use gpui_kit::*;
 use gpui_kit::base::Disableable;
@@ -216,6 +216,163 @@ fn open_capture_card(
     .ok()
 }
 
+/// 开一张独立悬浮卡窗：纸卡从书桌上「拖出来」之后的落点。
+/// 开窗约束同捕捉卡——`open_window` 内部同步 draw，必须在实体更新之外调用
+/// （这里由轮询循环在 `update_window` 闭包里调，实体借用已释放）。
+fn open_popout_card(
+    state_entity: &gpui::Entity<AppState>,
+    card_id: &NoteId,
+    origin_screen: gpui::Point<Pixels>,
+    cx: &mut App,
+) -> Option<gpui::WindowHandle<gpui_kit::base::Root>> {
+    let card_id = card_id.clone();
+    let card = state_entity
+        .read(cx)
+        .cards
+        .iter()
+        .find(|c| c.id == card_id)?
+        .clone();
+    let card_size = size(px(520.), px(420.));
+    let display = cx
+        .displays()
+        .first()
+        .map(|d| d.bounds())
+        .unwrap_or_else(|| Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1920.), px(1080.)),
+        });
+    // 落点夹进主显示器，防止窗飘到屏幕外。
+    let origin = point(
+        origin_screen
+            .x
+            .max(display.origin.x)
+            .min(display.origin.x + display.size.width - card_size.width),
+        origin_screen
+            .y
+            .max(display.origin.y)
+            .min(display.origin.y + display.size.height - card_size.height),
+    );
+    let entity = state_entity.clone();
+    // 标题带唯一短 ID：拖拽把手按标题找到本窗的 HWND（与主窗标题「无相笔记」区分开）。
+    let drag_title = format!("无相浮卡·{}", short_id(&card.id));
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin,
+                size: card_size,
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some(drag_title.clone().into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            focus: false,           // 弹出不抢焦点：书桌上多一张纸而已
+            kind: WindowKind::PopUp, // 置顶 + 不进任务栏
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        },
+        |window, cx| {
+            let view = cx.new(|cx| {
+                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
+                PopoutCardView {
+                    state: entity.clone(),
+                    card_id: card_id.clone(),
+                    drag_title,
+                }
+            });
+            // 根必须是 base::Root（同捕捉卡：裸视图黑底黑字）。
+            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
+        },
+    )
+    .ok()
+}
+
+/// 独立悬浮卡窗的根视图：从书桌上拖出来的那张纸卡，自己就是一个小窗。
+/// 把手行按住拖动整窗（Win32 系统移动循环）+ 收起按钮；卡身只读（编辑回主窗）。
+struct PopoutCardView {
+    state: gpui::Entity<AppState>,
+    card_id: NoteId,
+    drag_title: String,
+}
+
+impl Render for PopoutCardView {
+    fn render(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        let theme = cx.theme();
+        let cid = self.card_id.clone();
+        let state = self.state.read(cx);
+        let Some(card) = state.cards.iter().find(|c| c.id == cid) else {
+            // 卡已被删除：空壳（窗口留给用户点「收起」，或下次轮询清理）。
+            return div().size_full();
+        };
+        let card = card.clone();
+        let inlinks = state.inlinks_of(&card);
+        let drag_title = self.drag_title.clone();
+        v_flex()
+            .size_full()
+            .bg(theme.muted)
+            .text_color(theme.foreground)
+            .p(px(6.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .shadow_md()
+                    .overflow_hidden()
+                    // 把手行：按住拖动整窗；右侧收起。
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_2()
+                            .child(
+                                div()
+                                    .id("popout-drag")
+                                    .cursor(CursorStyle::OpenHand)
+                                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                                        if let Some(hwnd) =
+                                            platform::hwnd_by_title_contains(&drag_title)
+                                        {
+                                            platform::begin_window_drag_hwnd(hwnd);
+                                        }
+                                    })
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(format!("{} · 按住拖动", short_id(&card.id))),
+                                    ),
+                            )
+                            .child(
+                                Button::new("popout-close")
+                                    .ghost()
+                                    .label("收起")
+                                    .on_click(|_, window, _| window.remove_window()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .px_4()
+                            .py_3()
+                            .child(CardView::full(card, inlinks, None)),
+                    ),
+            )
+    }
+}
+
 /// 出手回链选择器状态：打开时持有筛选输入框状态。
 struct ConnectPicker {}
 
@@ -245,14 +402,30 @@ struct AppState {
     feed_state: FeedState,
     /// feed 状态落盘路径。
     feed_state_path: PathBuf,
-    /// 「加一句我的问题（可选）」输入框状态。
+    /// 「写一句自己的话 / 连接（可选）」输入框状态。
     capture_question_state: gpui::Entity<InputState>,
     /// 阅读场景的悬浮捕捉卡窗口（`WindowKind::PopUp`，不抢焦点）。None = 未开。
     strip_window: Option<gpui::WindowHandle<gpui_kit::base::Root>>,
     /// 待处理三问轮播的当前位置（游戏加载提示式，约 2.4s 换一句）。
     tip_index: usize,
+    /// 纸卡拖拽进行中：Some = 正在书桌上拖当前卡。
+    card_drag: Option<CardDrag>,
+    /// 每张卡的摆放偏移（相对居中位的 margin 偏移，会话级）——纸卡拖到哪就停在哪。
+    /// 键用 ID 字符串：NoteId 未派生 Hash。
+    card_offsets: HashMap<String, (Pixels, Pixels)>,
+    /// 拖出主窗释放 → 弹独立悬浮卡（意图：开窗必须在实体更新之外）。
+    popout: Option<(NoteId, gpui::Point<Pixels>)>,
+    /// 已弹出的独立悬浮卡窗句柄。
+    popout_windows: Vec<gpui::WindowHandle<gpui_kit::base::Root>>,
     /// 自身实体句柄（弱引用），用于方法内部触发重渲染通知。
     entity: Option<gpui::WeakEntity<AppState>>,
+}
+
+/// 一次纸卡拖拽会话：只有位移超过阈值才算拖（区分「点击芯片/按钮」与「拖卡」）。
+struct CardDrag {
+    card_id: NoteId,
+    last_cursor: gpui::Point<Pixels>,
+    moved: bool,
 }
 
 impl AppState {
@@ -305,6 +478,10 @@ impl AppState {
             capture_question_state,
             strip_window: None,
             tip_index: 0,
+            card_drag: None,
+            card_offsets: HashMap::new(),
+            popout: None,
+            popout_windows: Vec::new(),
             entity: None,
         };
 
@@ -355,6 +532,19 @@ impl AppState {
                                         if let Some(h) = open_capture_card(&state, cx) {
                                             state.update(cx, |s, _| s.strip_window = Some(h));
                                         }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    // 拖出主窗释放 → 弹一张独立悬浮卡（开窗在实体更新之外，同捕捉卡）。
+                    if ticks % 2 == 0 {
+                        let _ = cx.update_window(wnd, |_, _, cx| {
+                            if let Some(state) = this.upgrade() {
+                                let pop = state.update(cx, |s, _| s.popout.take());
+                                if let Some((id, origin)) = pop {
+                                    if let Some(h) = open_popout_card(&state, &id, origin, cx) {
+                                        state.update(cx, |s, _| s.popout_windows.push(h));
                                     }
                                 }
                             }
@@ -468,6 +658,66 @@ impl AppState {
             self.record_visit(id.clone());
             self.notify_self(cx);
         }
+    }
+
+    // ─────────────────── 纸卡拖拽（书桌上把卡片拖来拖去 / 拖出窗外弹独立卡） ───────────────────
+
+    /// 按下卡片：开始一次潜在拖拽（是否真拖由移动阈值决定，不干扰芯片/按钮点击）。
+    fn begin_card_drag(&mut self, id: &NoteId, cursor: gpui::Point<Pixels>) {
+        if self.view == ViewMode::Card && self.current().map(|c| c.id.clone()) == Some(id.clone())
+        {
+            self.card_drag = Some(CardDrag {
+                card_id: id.clone(),
+                last_cursor: cursor,
+                moved: false,
+            });
+        }
+    }
+
+    /// 拖动中：位移超阈值才算拖，累计到该卡的摆放偏移上。返回是否需要重渲染。
+    fn drag_card_to(&mut self, cursor: gpui::Point<Pixels>) -> bool {
+        let Some(d) = self.card_drag.as_mut() else {
+            return false;
+        };
+        let dx = cursor.x - d.last_cursor.x;
+        let dy = cursor.y - d.last_cursor.y;
+        d.last_cursor = cursor;
+        if !d.moved && dx.abs() < px(3.) && dy.abs() < px(3.) {
+            return false; // 微动不算拖：保住芯片 / 按钮的点击语义
+        }
+        d.moved = true;
+        let off = self
+            .card_offsets
+            .entry(d.card_id.to_string())
+            .or_insert((px(0.), px(0.)));
+        off.0 += dx;
+        off.1 += dy;
+        true
+    }
+
+    /// 松手：拖出主窗视口 → 记弹独立悬浮卡的意图（开窗在轮询循环里做）。
+    /// 返回是否需要重渲染。
+    fn end_card_drag(&mut self, cursor: gpui::Point<Pixels>, window: &mut Window) -> bool {
+        let Some(d) = self.card_drag.take() else {
+            return false;
+        };
+        if !d.moved {
+            return false;
+        }
+        let vp = window.viewport_size();
+        let inside =
+            cursor.x >= px(0.) && cursor.y >= px(0.) && cursor.x <= vp.width && cursor.y <= vp.height;
+        if !inside {
+            // 视口坐标 → 屏幕坐标：窗口原点 + 视口内位移
+            if let WindowBounds::Windowed(b) = window.window_bounds() {
+                let screen = point(b.origin.x + cursor.x, b.origin.y + cursor.y);
+                self.popout = Some((d.card_id.clone(), screen));
+                // 主窗里这张卡回到居中位（它已「独立」出去了）
+                self.card_offsets.remove(&d.card_id.to_string());
+                return true;
+            }
+        }
+        true
     }
 
     /// 历史轨迹：上一步（游标左移）。
@@ -639,7 +889,8 @@ impl AppState {
             card.blocks.push(Block::quote(draft.quote.clone(), id.clone()));
         }
         if !question.is_empty() {
-            card.blocks.push(Block::text(format!("我的问题：{}", question)));
+            // 自己的话原样入卡——zettelkasten 笔记未必是问题，不加前缀。
+            card.blocks.push(Block::text(question));
         }
         if is_shot {
             if let Some(p) = &card.provenance.media_path {
@@ -1011,11 +1262,28 @@ impl gpui::Render for RootView {
         // Esc 在根元素的 paint 阶段注册（on_key_down 内部转调 window.on_key_event，
         // 不能在 render 顶层直接调，否则 Prepaint 阶段触发 debug_assert_paint panic）。
         let esc_entity = state_entity.clone();
+        // 纸卡拖拽的 move/up 挂在根元素：拖动中光标会离开卡面，事件必须全窗可达。
+        let move_entity = state_entity.clone();
+        let up_entity = state_entity.clone();
         v_flex()
             .relative()
             .size_full()
             .bg(theme.muted) // 书桌：中性底，衬托纸卡
             .text_color(theme.foreground)
+            .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
+                move_entity.update(cx, |s, cx| {
+                    if s.drag_card_to(event.position) {
+                        cx.notify();
+                    }
+                });
+            })
+            .on_mouse_up(MouseButton::Left, move |event: &MouseUpEvent, window, cx| {
+                up_entity.update(cx, |s, cx| {
+                    if s.end_card_drag(event.position, window) {
+                        cx.notify();
+                    }
+                });
+            })
             .on_key_down(move |event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "Escape" {
                     esc_entity.update(cx, |state, cx| {
@@ -1142,6 +1410,16 @@ fn render_full_card(
                     state.jump_to(id, cx);
                 });
             });
+            let theme = cx.theme();
+            // 摆放偏移：拖到哪就停在哪（书桌上的纸卡，不钉死在居中位）。
+            let (ox, oy) = state
+                .card_offsets
+                .get(&card.id.to_string())
+                .copied()
+                .unwrap_or((px(0.), px(0.)));
+            // 拖拽：按下卡片即开始潜在拖拽（移动超阈值才生效，不干扰芯片点击）。
+            let drag_entity = state_entity.clone();
+            let drag_card_id = card.id.clone();
             div()
                 .flex_1()
                 .min_h_0()
@@ -1157,10 +1435,32 @@ fn render_full_card(
                                 .px_6()
                                 .py_6()
                                 .child(
+                                    // 纸卡本体：面积随内容自适应（宽高都不强撑），
+                                    // 上限仍是行宽纪律 ≤700px。
                                     v_flex()
-                                        .w_full()
                                         .max_w(px(READING_MEASURE))
                                         .gap(px(20.))
+                                        .p(px(28.))
+                                        .rounded(px(12.))
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .bg(theme.background)
+                                        .shadow_md()
+                                        .ml(ox)
+                                        .mt(oy)
+                                        .cursor(CursorStyle::OpenHand)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            move |event: &MouseDownEvent, _, cx| {
+                                                drag_entity.update(cx, |s, cx| {
+                                                    s.begin_card_drag(
+                                                        &drag_card_id,
+                                                        event.position,
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )
                                         // 解剖 8 标记全幅落位（类型/状态/ID/标题/正文/连接/回链/来源）
                                         .child(CardView::full(
                                             card.clone(),
