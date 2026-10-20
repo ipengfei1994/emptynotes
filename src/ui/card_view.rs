@@ -78,7 +78,7 @@ impl RenderOnce for CardView {
 
         v_flex()
             .w_full()
-            .bg(theme.background)
+            .bg(theme.popover) // 纸面：三表面里最亮的一层（纸=popover/壳=background/桌=深一档）
             .text_color(theme.foreground)
             .gap(px(14.))
             // ── 顶栏：类型标记 + 状态点 + 状态标签 + 唯一坐标 ID（#5 #4 #2）

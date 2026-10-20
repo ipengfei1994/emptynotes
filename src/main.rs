@@ -314,7 +314,7 @@ impl Render for PopoutCardView {
         let drag_title = self.drag_title.clone();
         v_flex()
             .size_full()
-            .bg(theme.muted)
+            .bg(desk_color(theme)) // 独立卡窗的书桌：只露一圈，同主窗桌面色
             .text_color(theme.foreground)
             .p(px(6.))
             .child(
@@ -324,7 +324,7 @@ impl Render for PopoutCardView {
                     .rounded(px(12.))
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.background)
+                    .bg(theme.popover)
                     .shadow_md()
                     .overflow_hidden()
                     // 把手行：按住拖动整窗；右侧收起。
@@ -1359,7 +1359,7 @@ impl gpui::Render for RootView {
         v_flex()
             .relative()
             .size_full()
-            .bg(theme.muted) // 书桌：中性底，衬托纸卡
+            .bg(desk_color(theme)) // 书桌：比界面卡深一档，衬出「卡上有卡」
             .text_color(theme.foreground)
             .on_mouse_move(move |event: &MouseMoveEvent, _, cx| {
                 move_entity.update(cx, |s, cx| {
@@ -1548,7 +1548,7 @@ fn render_full_card(
                                         .rounded(px(12.))
                                         .border_1()
                                         .border_color(theme.border)
-                                        .bg(theme.background)
+                                        .bg(theme.popover) // 纸卡：三表面里最亮的一层
                                         .shadow_md()
                                         .overflow_hidden() // 任何内容都不得画出纸卡圆角之外
                                         // 拖拽偏移用 relative 定位：不影响布局尺寸，
@@ -1677,7 +1677,7 @@ fn render_writing(
                                         .rounded(px(10.))
                                         .border_1()
                                         .border_color(theme.border)
-                                        .bg(theme.background),
+                                        .bg(theme.popover),
                                 )
                                 // 出口：完成（回写落盘）/ 取消（丢弃）
                                 .child(
@@ -1936,7 +1936,7 @@ fn capture_card_content(
         .rounded(px(12.))
         .border_1()
         .border_color(theme.border)
-        .bg(theme.background)
+        .bg(theme.popover)
         .overflow_hidden()
         .child(header.p(px(14.)))
         .child(div().h(px(1.)).bg(theme.border.opacity(0.5)))
@@ -2069,7 +2069,7 @@ fn render_registry(
                                             .rounded(px(10.))
                                             .border_1()
                                             .border_color(theme.border)
-                                            .bg(theme.background)
+                                            .bg(theme.popover) // 迷你卡也是纸：与全幅纸卡同色
                                             .cursor(CursorStyle::PointingHand)
                                             .hover(|this| {
                                                 this.border_color(theme.link)
@@ -2368,7 +2368,7 @@ fn render_connect_picker(
                 .rounded(px(10.))
                 .border_1()
                 .border_color(theme.border)
-                .bg(theme.background)
+                .bg(theme.popover) // 浮在纸卡上的选择器：同纸面，靠投影分层
                 .shadow_md()
                 .child(
                     h_flex()
@@ -2847,6 +2847,20 @@ fn short_id(id: &NoteId) -> String {
 /// 朱砂：主题里映射在 danger 位——只用于待处理提醒、引线与链接。
 fn cinnabar(theme: &Theme) -> Hsla {
     theme.danger
+}
+
+/// 书桌底色：比界面卡更深一档的桌面。三个表面由此拉开层次——
+/// 纸卡（popover，最亮）浮在界面卡（background）上，界面卡摆在书桌（最暗）上；
+/// 否则暗色下界面卡与书桌融成一片黑，读不出「卡上有卡」。
+fn desk_color(theme: &Theme) -> Hsla {
+    let factor = match theme.mode {
+        ThemeMode::Dark => 0.55,
+        ThemeMode::Light => 0.92,
+    };
+    Hsla {
+        l: (theme.background.l * factor).min(1.),
+        ..theme.background
+    }
 }
 
 /// 应用自有资产源：品牌标记 SVG + gpui-kit 全量图标目录的链接。
