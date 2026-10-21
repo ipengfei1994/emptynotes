@@ -161,6 +161,7 @@ mod imp {
         // 选区/光标坐标：把捕捉框锚定在选中内容旁边（文本插入符矩形为主，鼠标位置回退）。
         fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GuiThreadInfo) -> i32;
         fn GetCursorPos(pt: *mut POINT) -> i32;
+        fn WindowFromPoint(pt: POINT) -> isize;
         fn GetDpiForSystem() -> u32;
     }
 
@@ -255,7 +256,8 @@ mod imp {
                         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), 256);
                         if n > 0 {
                             let title = String::from_utf16_lossy(&buf[..n as usize]);
-                            if title.contains("无相笔记") {
+                            // 精确匹配：写作窗标题是「无相笔记 · 写作」，不能被误认成主窗。
+                            if title == "无相笔记" {
                                 *(ctx as *mut Option<isize>) = Some(hwnd);
                                 return 0; // 停止枚举
                             }
@@ -287,6 +289,32 @@ mod imp {
         unsafe {
             ReleaseCapture();
             PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+        }
+    }
+
+    /// 对光标正压着的那个本进程窗口发起拖拽（无边框自绘 chrome 的通用把手）。
+    ///
+    /// 为什么按光标取窗：捕捉卡 / 写作窗都没有系统标题栏，把手散落在不同窗里；
+    /// 而把手被按下的瞬间，光标必然压在自己窗上——不是我们的窗，这次鼠标按下
+    /// 根本不会派发到我们的视图。`WindowFromPoint` 即拿到它（gpui 一窗一个
+    /// HWND，无子窗口，取到即准；屏幕右缘那道缝是 WS_EX_TRANSPARENT，会被跳过）。
+    /// 仍校验进程 ID：绝不给别人的窗发移动消息。
+    pub fn begin_window_drag_at_cursor() {
+        unsafe {
+            let mut pt: POINT = std::mem::zeroed();
+            if GetCursorPos(&mut pt) == 0 {
+                return;
+            }
+            let hwnd = WindowFromPoint(pt);
+            if hwnd == 0 {
+                return;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != GetCurrentProcessId() {
+                return;
+            }
+            begin_window_drag_hwnd(hwnd);
         }
     }
 
@@ -792,6 +820,7 @@ mod imp {
     pub fn begin_window_drag() {}
 
     pub fn begin_window_drag_hwnd(_hwnd: isize) {}
+    pub fn begin_window_drag_at_cursor() {}
 
     pub fn hwnd_by_title_contains(_fragment: &str) -> Option<isize> {
         None

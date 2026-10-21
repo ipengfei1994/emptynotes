@@ -34,8 +34,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
-    point, px, size, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent, Render,
-    Stateful, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    point, px, size, App, Bounds, Div, FontWeight, Hsla, InteractiveElement, KeyDownEvent,
+    MouseButton, Render, Stateful, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind,
 };
 use gpui_kit::*;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -572,9 +573,15 @@ impl Render for WriteView {
                                     )
                                     .child(
                                         div()
+                                            .id("write-id-grip")
                                             .font_family(MONO_FONT)
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
+                                            // 把手：坐标不是字，是这张纸的檐——按住拖着走。
+                                            .cursor(CursorStyle::OpenHand)
+                                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                                platform::begin_window_drag_at_cursor();
+                                            })
                                             .child(short_id(&card.id)),
                                     ),
                             )
@@ -653,9 +660,15 @@ impl Render for WriteView {
                             .gap(px(4.))
                             .child(
                                 div()
+                                    .id("write-side-grip")
                                     .font_family(MONO_FONT)
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
+                                    // 把手②：侧栏抬头，同理可拖。
+                                    .cursor(CursorStyle::OpenHand)
+                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                        platform::begin_window_drag_at_cursor();
+                                    })
                                     .child(if needed.is_empty() {
                                         "还不需要别的卡".to_string()
                                     } else {
@@ -1716,7 +1729,9 @@ fn capture_card_content(
     }
 
     // 捕到的原文：压暗两档衬在上方（也只是文字，不给框）。
+    // 它同时是这张浮动卡的把手——不是你的字的地方，就是框：按住就能拖走。
     let quote_block = div()
+        .id("capture-quote-grip")
         .when(draft.got_text, |this| {
             this.child(
                 div()
@@ -1743,6 +1758,15 @@ fn capture_card_content(
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child("没捕到新文字——先在源界面选中文字，再按 ⌥⇧C"),
+            )
+        })
+        // 把手①：原文区。整张卡只有它不是你的字，按住即拖（光标变成张开的爪）。
+        .when(floating, |this| {
+            this.cursor(CursorStyle::OpenHand).on_mouse_down(
+                MouseButton::Left,
+                |_, _, _| {
+                    platform::begin_window_drag_at_cursor();
+                },
             )
         });
 
@@ -1789,10 +1813,20 @@ fn capture_card_content(
         .child(div().flex_1())
         .child(
             div()
+                .id("capture-provenance-grip")
                 .font_family(MONO_FONT)
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(provenance_parts.join(" · ")),
+                .child(provenance_parts.join(" · "))
+                // 把手②：出处行。卡的天头地脚都说得通——夹在中间的字才是你的。
+                .when(floating, |this| {
+                    this.cursor(CursorStyle::OpenHand).on_mouse_down(
+                        MouseButton::Left,
+                        |_, _, _| {
+                            platform::begin_window_drag_at_cursor();
+                        },
+                    )
+                }),
         );
 
     // 自己的话：透明、无边框、只有文字（场景① 的全部 chrome 就是这些字）。
