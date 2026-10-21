@@ -38,7 +38,8 @@ pub struct CapturedText {
 #[cfg(windows)]
 mod imp {
     use super::{CapturedText, OnceLock};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::sync::Mutex;
     use std::time::Duration;
 
     // ---- 常量 ----
@@ -64,23 +65,26 @@ mod imp {
     // ---- 屏幕边缘呼吸线（独立分层窗口，抢眼不抢焦点）----
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_LAYERED: u32 = 0x0008_0000;
-    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-    const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
+    const SW_RESTORE: i32 = 9;
     const LWA_ALPHA: u32 = 0x0000_0002;
     const WM_PAINT: u32 = 0x000F;
     const WM_TIMER: u32 = 0x0113;
     const WM_DESTROY: u32 = 0x0002;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
     const SM_CXSCREEN: i32 = 0;
-    /// 呼吸线粗细（物理像素，屏幕顶边）。
-    const EDGE_HEIGHT: i32 = 4;
-    /// 一次呼吸的周期（与卡内呼吸点同相位感：约 720ms 半周期）。
+    const SM_CYSCREEN: i32 = 1;
+    /// 细线粗细（物理像素，贴屏幕右缘）——那道「缝」的宽度。
+    const EDGE_WIDTH: i32 = 3;
+    /// 细线的呼吸周期（ms）。
     const EDGE_CYCLE_MS: u64 = 1400;
-    /// 呼吸线定时器步长。
+    /// 细线定时器步长。
     const EDGE_TICK_MS: u32 = 60;
+    /// 写入时一道流光顺线扫过的时长（ms）。
+    const EDGE_SWEEP_MS: u64 = 900;
 
     #[repr(C)]
     struct Msg {
@@ -134,6 +138,9 @@ mod imp {
         fn PostQuitMessage(code: i32);
         fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
         fn GetForegroundWindow() -> isize;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn AttachThreadInput(attach_to: u32, attach_from: u32, do_attach: i32) -> i32;
         fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> isize;
         fn CloseHandle(handle: isize) -> i32;
         fn QueryFullProcessImageNameW(
@@ -202,6 +209,40 @@ mod imp {
     static OUR_HWND: OnceLock<Option<isize>> = OnceLock::new();
 
     /// 找到本进程的主窗口 HWND（按进程 ID + 窗口标题含「无相笔记」匹配，命中即缓存）。
+    /// 把我们自己的窗口带到前台（点屏幕右缘那道缝时用）。
+    ///
+    /// Windows 的前台锁：非前台进程直接 `SetForegroundWindow` 只会让任务栏闪一下。
+    /// 经典绕法——先 `AttachThreadInput` 借前台线程的输入队列，再设前台，最后解绑。
+    /// 只从主线程调（gpui 的 `update_window` 闭包里）。
+    pub fn activate_our_window() {
+        let Some(hwnd) = our_hwnd() else {
+            return;
+        };
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg == hwnd {
+                return;
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let mut pid = 0u32;
+            let our_thread = GetWindowThreadProcessId(hwnd, &mut pid);
+            let fg_thread = if fg != 0 {
+                GetWindowThreadProcessId(fg, &mut pid)
+            } else {
+                0
+            };
+            if fg_thread != our_thread {
+                AttachThreadInput(fg_thread, our_thread, 1);
+            }
+            SetForegroundWindow(hwnd);
+            if fg_thread != our_thread {
+                AttachThreadInput(fg_thread, our_thread, 0);
+            }
+        }
+    }
+
     pub fn our_hwnd() -> Option<isize> {
         *OUR_HWND.get_or_init(|| {
             let mut found: Option<isize> = None;
@@ -517,10 +558,15 @@ mod imp {
         )
     }
 
-    // ─────────────────── 屏幕边缘呼吸线 ───────────────────
+    // ─────────────────── 屏幕右缘的细线（另一个空间的缝） ───────────────────
 
-    /// 呼吸到期时刻（UNIX 毫秒）。> now 即显示，<= now 即隐藏。
-    static EDGE_UNTIL: AtomicU64 = AtomicU64::new(0);
+    /// 待处理强度（0 = 静默的缝，255 = 满满一腔待落位的卡）。
+    /// AppState 在有 / 无待落位卡时写入，细线据此决定要不要呼吸。
+    static EDGE_INTENSITY: AtomicU8 = AtomicU8::new(0);
+    /// 流光起始时刻（UNIX 毫秒）：写入一张卡时置 now，细线扫一道光回应。
+    static EDGE_SWEEP_AT: AtomicU64 = AtomicU64::new(0);
+    /// 点细线的回调（拉开「另一个空间」）。窗过程不能捕获环境，故存静态。
+    static EDGE_TAP: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
 
     fn now_ms() -> u64 {
         std::time::SystemTime::now()
@@ -529,7 +575,7 @@ mod imp {
             .unwrap_or(0)
     }
 
-    /// 呼吸线的窗口过程：只处理绘制与销毁，其余交给 DefWindowProc。
+    /// 细线的窗口过程：绘制（常态淡痕 / 呼吸 / 流光扫过）+ 点击转发。
     unsafe extern "system" fn edge_wnd_proc(
         hwnd: isize,
         msg: u32,
@@ -541,35 +587,54 @@ mod imp {
                 // 朱砂 #B5443A（COLORREF 是 0x00BBGGRR）
                 let brush = CreateSolidBrush(0x003A_44B5);
                 let dc = GetDC(hwnd);
+                let now = now_ms();
+                let intensity = EDGE_INTENSITY.load(Ordering::SeqCst) as f64 / 255.0;
+                // 呼吸相位：有卡在等时才喘气。
+                let phase =
+                    ((now % EDGE_CYCLE_MS) as f64 / EDGE_CYCLE_MS as f64) * std::f64::consts::TAU;
+                let breath = 0.5 + 0.5 * phase.sin();
+                // 常态：一道几乎看不见的缝；有卡：泛起来喘气。
+                let mut alpha = 26.0 + intensity * (46.0 + 170.0 * breath);
+                // 一道光灌进线里、顺着线走下去、余韵渐消（写入的瞬间）。
+                // 分层窗只有整窗一个 alpha，所以用「先灌满、再衰减」近似那道流光的走势。
+                let sweep_at = EDGE_SWEEP_AT.load(Ordering::SeqCst);
+                if sweep_at > 0 {
+                    let t = (now - sweep_at) as f64 / EDGE_SWEEP_MS as f64;
+                    if (0.0..1.0).contains(&t) {
+                        // 前 1/4 灌进去，后 3/4 顺着线流走。
+                        let glow = if t < 0.25 {
+                            t / 0.25
+                        } else {
+                            1.0 - (t - 0.25) / 0.75
+                        };
+                        alpha = (alpha + 200.0 * glow).min(255.0);
+                    }
+                }
                 let rect = Rect {
                     left: 0,
                     top: 0,
-                    right: 1 << 24, // 整条都填满，够宽
-                    bottom: EDGE_HEIGHT,
+                    right: EDGE_WIDTH,
+                    bottom: GetSystemMetrics(SM_CYSCREEN),
                 };
                 FillRect(dc, &rect, brush);
                 ReleaseDC(hwnd, dc);
+                let _ = (wparam, lparam);
+                SetLayeredWindowAttributes(hwnd, 0, alpha.clamp(0.0, 255.0) as u8, LWA_ALPHA);
                 0
             },
             WM_TIMER => {
-                // 心跳：按正弦相位调整窗透明度，形成呼吸（0.35 ↔ 0.90）。
-                let now = now_ms();
-                let until = EDGE_UNTIL.load(Ordering::SeqCst);
-                if now >= until {
-                    unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
-                    }
-                } else {
-                    let phase = ((now % EDGE_CYCLE_MS) as f64 / EDGE_CYCLE_MS as f64)
-                        * std::f64::consts::TAU;
-                    let breath = 0.35 + 0.55 * (0.5 + 0.5 * phase.sin());
-                    // 收尾 800ms 内淡出，避免硬切消失。
-                    let left = (until - now).min(800) as f64 / 800.0;
-                    let alpha = (breath * left * 255.0).clamp(0.0, 255.0) as u8;
-                    unsafe {
-                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
-                        InvalidateRect(hwnd, 0, 0);
+                // 心跳：细线常驻（不隐藏），每帧重算 alpha / 流光位置。
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    InvalidateRect(hwnd, 0, 0);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                // 点那道缝 → 拉开线的另一侧（另一个空间）。
+                if let Ok(guard) = EDGE_TAP.lock() {
+                    if let Some(cb) = guard.as_ref() {
+                        cb();
                     }
                 }
                 0
@@ -582,12 +647,17 @@ mod imp {
         }
     }
 
-    /// 启动呼吸线线程：建一条贴屏幕顶边、置顶、穿透点击、永不被激活的细线，
-    /// 平时隐藏，被 `pulse_edge_breath` 唤醒才呼吸几秒。
+    /// 启动屏幕右缘的细线：一条 3px、置顶、永不被激活的朱砂缝。
     ///
-    /// 为什么独立线程：它要有自己的 GetMessage 循环承载 WM_TIMER；
+    /// - 常态几乎不可见——它只是「那里有另一个空间」的痕迹；
+    /// - 有待落位的卡时按呼吸相位泛光（`set_edge_intensity`）；
+    /// - 写入一张卡时一道流光顺线扫过（`pulse_edge_breath`）；
+    /// - 点它 → `on_tap` 回调（拉开线的另一侧）。
+    ///
+    /// 为什么独立线程：它要有自己的 GetMessage 循环承载 WM_TIMER / 点击；
     /// 也绝不触碰 gpui 主线程，避免在 AppCell 借用期内重入。
-    pub fn spawn_edge_breath() {
+    pub fn spawn_edge_thread(on_tap: impl Fn() + Send + 'static) {
+        *EDGE_TAP.lock().unwrap() = Some(Box::new(on_tap));
         std::thread::spawn(|| {
             let class_name: Vec<u16> = "EmptyNotesEdge\0".encode_utf16().collect();
             let class = WndClassW {
@@ -603,21 +673,22 @@ mod imp {
                 class_name: class_name.as_ptr(),
             };
             if unsafe { RegisterClassW(&class) } == 0 {
-                eprintln!("[EmptyNotes] 屏幕边缘呼吸线注册失败，退化为无呼吸反馈");
+                eprintln!("[EmptyNotes] 屏幕右缘细线注册失败，退化为无线索");
                 return;
             }
             let width = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+            let height = unsafe { GetSystemMetrics(SM_CYSCREEN) };
             let hwnd = unsafe {
                 CreateWindowExW(
-                    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW
-                        | WS_EX_NOACTIVATE,
+                    // 刻意不加 WS_EX_TRANSPARENT：那道缝要能被点开。
+                    WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                     class_name.as_ptr(),
                     class_name.as_ptr(),
                     WS_POPUP,
+                    width - EDGE_WIDTH,
                     0,
-                    0,
-                    width,
-                    EDGE_HEIGHT,
+                    EDGE_WIDTH,
+                    height,
                     0,
                     0,
                     0,
@@ -625,7 +696,7 @@ mod imp {
                 )
             };
             if hwnd == 0 {
-                eprintln!("[EmptyNotes] 屏幕边缘呼吸线创建失败，退化为无呼吸反馈");
+                eprintln!("[EmptyNotes] 屏幕右缘细线创建失败，退化为无线索");
                 return;
             }
             unsafe {
@@ -640,12 +711,15 @@ mod imp {
         });
     }
 
-    /// 呼吸一次：让顶边的朱砂细线按呼吸相位亮起 `ms` 毫秒（默认 4 秒）。
-    /// 可从任意线程调用——只写一个原子量，呼吸线程下一拍（≤60ms）就接上。
-    pub fn pulse_edge_breath(ms: u64) {
-        EDGE_UNTIL.store(now_ms() + ms, Ordering::SeqCst);
+    /// 待落位的强度：0 = 静默的缝，255 = 满满一腔。卡片集合变化时写入。
+    pub fn set_edge_intensity(v: u8) {
+        EDGE_INTENSITY.store(v, Ordering::SeqCst);
     }
 
+    /// 写入的瞬间：一道流光顺线扫过——卡片进了线的另一侧。
+    pub fn pulse_edge_breath(_ms: u64) {
+        EDGE_SWEEP_AT.store(now_ms(), Ordering::SeqCst);
+    }
     /// 启动全局热键 ⌥⇧C 监听线程：命中即回调 `on_capture`。
     ///
     /// hWnd=NULL 的 RegisterHotKey 把 WM_HOTKEY 送进本线程消息队列；
@@ -714,6 +788,7 @@ mod imp {
     pub fn our_hwnd() -> Option<isize> {
         None
     }
+    pub fn activate_our_window() {}
     pub fn begin_window_drag() {}
 
     pub fn begin_window_drag_hwnd(_hwnd: isize) {}
@@ -724,7 +799,8 @@ mod imp {
     pub fn is_our_window_foreground() -> bool {
         false
     }
-    pub fn spawn_edge_breath() {}
+    pub fn spawn_edge_thread(_on_tap: impl Fn() + Send + 'static) {}
+    pub fn set_edge_intensity(_v: u8) {}
     pub fn pulse_edge_breath(_ms: u64) {}
     pub fn read_clipboard_text() -> Option<String> {
         None

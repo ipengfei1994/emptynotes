@@ -1,24 +1,30 @@
-//! 无相笔记 (EmptyNotes) — 主界面入口：一张卡即界面（2026-10-19 二次跃迁）。
+//! 无相笔记 (EmptyNotes) — 屏幕右缘一道缝，缝的另一侧是一个极简的容器（2026-10-21 重构）。
 //!
-//! 设计系统（PRD §1.5 二次跃迁 + 桌面《UI 设计方案》）：
+//! 三个场景，三种注意力姿态，各自独立成一个界面：
+//! ① **捕获**：浮动透明卡——整窗只有文字（捕到的原文压暗两档 + 正在写的话 +
+//!    「存 ⏎」「弃 Esc」）。零摩擦，不承载落位仪式。存下的卡裸进 `Inbox`，
+//!    化作一道流光顺着屏幕右缘那道细线被吸进去——线的另一侧就是②。
+//! ② **里侧**（主窗）：一个极简克制的容器，容纳积累下来的所有卡片。
+//!    整窗只有一种视觉元素——一行一卡（色点：色相 = 状态、明度 = 新鲜度）。
+//!    没有刊头、没有图例、没有按钮阵列。Esc = 收起，退回屏幕右缘那道缝。
+//! ③ **写作**：1080×760 独立窗，左 = 一张纸（状态点 / 标题 / 衬线正文 / 底部两个词
+//!    「完成」「落位」），右 = 一侧摆着「需要的卡」。Esc = 完成。
+//!
+//! 那道缝（`platform::spawn_edge_thread`）：屏幕右缘一条 3px 的朱砂细线，常驻、
+//! 置顶、永不被激活。常态几乎不可见；有待落位的卡时按呼吸相位泛光；写入一张卡时
+//! 一道光灌进线里再流走；点它 → 把「里侧」拉回眼前。
+//!
+//! 设计系统（PRD §1.5 二次跃迁 + §9.4 三场景分治）：
 //! - 主题 `themes/emptynotes.json`：纸白 `#FAF9F6` / 墨 `#1C1B1A` /
 //!   朱砂 `#B5443A` / 暖灰白 `#E8E4DC`；深色为深墨 `#16161A` + 米白。
-//!   朱砂是稀缺的注意力资源——只用于待处理提醒、引线与链接，不做装饰。
-//! - 排版：界面文字用系统无衬线；阅读区用衬线（Noto Serif SC，思源宋体同源），
+//!   朱砂是稀缺的注意力资源——只用于待处理提醒、引线与那道缝，不做装饰。
+//! - 排版：界面文字用系统无衬线；卡片标题与正文用衬线（Noto Serif SC，思源宋体同源），
 //!   18px / 行高 1.75 / 行宽 ≤ 700px（约 38 个汉字）；元信息（ID/日期/出处）等宽。
-//! - **一张卡即界面**：没有货架、没有收件箱、没有右面板。开机即一张卡的全幅展开态；
-//!   标题栏 = 卡头（品牌 + ID 面包屑 + 窗口控件），卡身 = 全幅卡片
-//!   （`CardView::full`，解剖 8 标记），卡脚 = 前后张导航。
-//!   收藏癖的结构性根因（货架 / CARDS·N / 待入库）随之移除。
-//! - **捕捉层（F3）**：任意界面选中文字 → ⌥⇧C → 模拟复制 + 读剪贴板 +
-//!   前台窗口标题 → 主窗口浮现「呼吸线吸入条」→ 存为菩提（Fleeting 卡并落盘），
-//!   或挂到当前卡；⌥⇧X 读剪贴板图像 → 落盘为截图卡。应用找你，不是你找应用。
-//! - 导航 = 顺链摸瓜（卡身连接区芯片可点）→ 历史轨迹（上一步/下一步）→
-//!   （F4）登记册 →（F5）重映 → 全文搜索。
-//! - （F2 留肉）出手回链：卡身「＋连接」打开选择器，点目标卡 + 关系即建边（对方自动获得回链）。
+//! - **优雅 = 减法，一屏一种视觉语法**：每次加东西先数语法种类数，多于一种就降级为文字层级。
+//! - 落位纪律：裸链（只连不说为什么）在创建时就被拦住，理由落进 `Link.why`。
 //!
-//! 组件来自 gpui-kit 0.7.3（StatusBar / Button / Tag / Input）；卡身由
-//! `ui::card_view::CardView` 渲染；Win32 平台能力（窗口拖拽 / 全局热键）在 `platform`。
+//! 组件来自 gpui-kit 0.7.3（Button / Input / Textarea / Icon）；Win32 平台能力
+//! （窗口拖拽 / 全局热键 / 屏幕右缘的缝）在 `platform`。
 
 mod platform;
 
@@ -56,10 +62,6 @@ const READING_FONT: &str = "Noto Serif SC";
 const MONO_FONT: &str = "Consolas";
 /// 正文行宽上限（px）：18px 汉字 × 约 38 字（设计稿 36–42 字）。
 const READING_MEASURE: f32 = 700.;
-/// 屏幕边缘呼吸线：静默吸气成功后的呼吸时长（ms）。
-const EDGE_BREATH_MS: u64 = 4000;
-/// 按了热键但没选中内容时的轻呼吸时长（ms）——只示意「听到了」，不造空卡。
-const EDGE_BREATH_EMPTY_MS: u64 = 1200;
 /// 悬浮捕捉卡无人理会的自动存盘时限（秒）：不处理也能存下来，绝不丢字。
 const STRIP_AUTOSAVE_SECS: i64 = 15;
 
@@ -192,61 +194,24 @@ fn open_capture_card(
     .ok()
 }
 
-/// 开「边缘光条」窗：贴在屏幕右缘的细长常驻窗，捕获的卡存完就落进这里。
+/// 「里侧」的根视图：屏幕右缘那道缝的另一边。
 ///
-/// 它是场景①（捕获）到场景②（书架）的交接件：光在呼吸 = 还有没落位的卡；
-/// 点一颗光 → 开写作窗处理那张卡。不是收件箱冷藏库——光一直在催。
-fn open_bar_window(
-    state_entity: &gpui::Entity<AppState>,
-    cx: &mut App,
-) -> Option<gpui::WindowHandle<gpui_kit::base::Root>> {
-    let display = cx
-        .displays()
-        .first()
-        .map(|d| d.bounds())
-        .unwrap_or_else(|| Bounds {
-            origin: point(px(0.), px(0.)),
-            size: size(px(1920.), px(1080.)),
-        });
-    let bar_size = size(px(46.), px(260.));
-    let origin = point(
-        display.origin.x + display.size.width - bar_size.width - px(6.),
-        display.origin.y + (display.size.height - bar_size.height) / 2.,
-    );
-    let entity = state_entity.clone();
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds {
-                origin,
-                size: bar_size,
-            })),
-            titlebar: None,          // 无边框：光条不是窗口，是一条光
-            focus: false,            // 不抢焦点：它只是挂在边上提醒
-            kind: WindowKind::PopUp, // 置顶 + 不进任务栏
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        },
-        |window, cx| {
-            let view = cx.new(|cx| {
-                cx.observe(&entity, |_, _, cx| cx.notify()).detach();
-                BarView {
-                    state: entity.clone(),
-                }
-            });
-            cx.new(|cx| gpui_kit::base::Root::new(view, window, cx))
-        },
-    )
-    .ok()
-}
-
-/// 边缘光条的根视图：一排呼吸的光点，一颗 = 一张待落位的卡。
-struct BarView {
+/// 极简克制到什么程度——整窗只有一种视觉元素：一行一卡。
+/// 没有刊头、没有图例、没有按钮阵列、没有分排标签；颜色只承载信息
+/// （色点：色相 = 状态、明度 = 新鲜度），其余全是文字层级。
+/// Esc = 收起这道门，退回屏幕右缘那道缝。
+struct InnerView {
     state: gpui::Entity<AppState>,
 }
 
-impl Render for BarView {
+impl InnerView {
+    fn new(state: gpui::Entity<AppState>, cx: &mut gpui::Context<Self>) -> Self {
+        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+        Self { state }
+    }
+}
+
+impl Render for InnerView {
     fn render(
         &mut self,
         _window: &mut Window,
@@ -254,59 +219,190 @@ impl Render for BarView {
     ) -> impl IntoElement {
         let state = self.state.read(cx);
         let theme = cx.theme();
-        let breath = state.breath;
-        let pending = state.pending();
         let entity = self.state.clone();
+        let esc_entity = entity.clone();
+        let shown = state.filtered_cards(cx);
+        let querying = !state.registry_query(cx).is_empty();
 
         v_flex()
             .size_full()
-            .items_center()
-            .justify_center()
-            .gap(px(8.))
-            .py_2()
+            .bg(theme.popover)
+            .text_color(theme.foreground)
+            // Esc = 收起：卡片都在线的另一侧，随时可以再拉开。
+            .on_key_down(move |event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "Escape" {
+                    esc_entity.update(cx, |s, cx| {
+                        s.cancel_connect(window, cx);
+                        cx.notify();
+                    });
+                    window.minimize_window();
+                }
+            })
+            .child(render_inner_title_bar(&state, &entity, cx))
+            // 筛选线：不占地方的一行字，打字即过滤；没内容时几乎不存在。
             .child(
                 div()
-                    .font_family(MONO_FONT)
-                    .text_xs()
-                    .text_color(if pending.is_empty() {
-                        theme.muted_foreground
-                    } else {
-                        cinnabar(theme)
-                    })
-                    .child(format!("{}", pending.len())),
+                    .w_full()
+                    .max_w(px(640.))
+                    .mx_auto()
+                    .px_4()
+                    .pt_2()
+                    .child(
+                        Input::new(&state.registry_query_state)
+                            .id("inner-query")
+                            .w_full()
+                            .font_family(MONO_FONT)
+                            .text_xs(),
+                    ),
             )
+            // 一行一卡：整窗唯一的视觉语法。
             .child(
-                v_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .children(pending.iter().take(7).map(|card| {
-                        let cid = card.id.clone();
-                        let jump = entity.clone();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
                         div()
-                            .id(format!("bar-light-{}", short_id(&cid)))
-                            .size(px(10.))
-                            .rounded_full()
-                            .bg(cinnabar(theme))
-                            .opacity(if breath { 0.9 } else { 0.4 })
-                            .cursor(CursorStyle::PointingHand)
-                            .on_click(move |_, _, cx| {
-                                jump.update(cx, |s, cx| s.request_write(&cid, cx));
-                            })
-                    })),
+                            .size_full()
+                            .overflow_y_scrollbar()
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(640.))
+                                    .mx_auto()
+                                    .pb_6()
+                                    .when(shown.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .py_10()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child(if querying {
+                                                    "没有命中。"
+                                                } else {
+                                                    "还空着——去别处选中文字按 ⌥⇧C，或在右上角写一张。"
+                                                }),
+                                        )
+                                    })
+                                    .children(shown.iter().map(|card| {
+                                        let cid = card.id.clone();
+                                        let jump = entity.clone();
+                                        let fill = spine_color(
+                                            card.status,
+                                            freshness(card.created),
+                                            theme,
+                                        );
+                                        h_flex()
+                                            .id(format!("inner-row-{}", short_id(&cid)))
+                                            .w_full()
+                                            .h(px(34.))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_3()
+                                            .px_4()
+                                            .rounded(px(4.))
+                                            .cursor(CursorStyle::PointingHand)
+                                            .hover(|this| this.bg(theme.muted))
+                                            .on_click(move |_, _, cx| {
+                                                jump.update(cx, |s, cx| s.request_write(&cid, cx));
+                                            })
+                                            .child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(fill),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(READING_FONT)
+                                                    .text_base()
+                                                    .child(if card.title.is_empty() {
+                                                        card_snippet(card)
+                                                    } else {
+                                                        card.title.clone()
+                                                    }),
+                                            )
+                                    })),
+                            ),
+                    ),
             )
-            .when(pending.is_empty(), |this| {
-                this.child(
-                    div()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(theme.muted_foreground)
-                        .opacity(0.3),
-                )
-            })
     }
 }
 
-/// 开写作窗：纸页 + 工具栏 + 一侧摆需要的卡（场景③）。
+/// 「里侧」的标题栏：极简到只剩品牌、计数、一张新纸的入口。
+/// 系统标题栏被 `appears_transparent` 隐藏，这里自绘（含窗口控件）。
+fn render_inner_title_bar(
+    state: &AppState,
+    state_entity: &gpui::Entity<AppState>,
+    cx: &App,
+) -> impl gpui::IntoElement {
+    let theme = cx.theme();
+    let entity_new = state_entity.clone();
+    let count = if !state.registry_query(cx).is_empty() {
+        format!("{} / {}", state.filtered_cards(cx).len(), state.cards.len())
+    } else {
+        format!("{}", state.cards.len())
+    };
+    h_flex()
+        .id("inner-titlebar")
+        .h(px(38.))
+        .w_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_between()
+        .px_3()
+        .bg(theme.popover)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .flex_1()
+                .h_full()
+                .items_center()
+                .gap_2()
+                .min_w(px(0.))
+                .cursor(CursorStyle::OpenHand)
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    platform::begin_window_drag();
+                })
+                .child(render_logo_mark(cx))
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(count),
+                ),
+        )
+        .child(
+            h_flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .id("inner-new")
+                        .font_family(READING_FONT)
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .cursor(CursorStyle::PointingHand)
+                        .child("＋")
+                        .on_click(move |_, _, cx| {
+                            entity_new.update(cx, |state, cx| {
+                                state.new_card(cx);
+                                if let Some(id) = state.current().map(|c| c.id.clone()) {
+                                    state.request_write(&id, cx);
+                                }
+                            });
+                        }),
+                )
+                .child(render_window_controls(cx)),
+        )
+}
+
+/// 开写作窗：一张纸 + 一侧摆需要的卡（场景③）。
 /// 开窗约束同捕捉卡——`open_window` 内部同步 draw，必须在实体更新之外调用。
 fn open_write_window(
     state_entity: &gpui::Entity<AppState>,
@@ -441,22 +537,22 @@ impl Render for WriteView {
             .child(
                 h_flex()
                     .size_full()
-                    .gap(px(12.))
-                    .p(px(12.))
-                    // ── 纸页：标题 + 正文 + 工具栏 ──
+                    .gap(px(16.))
+                    .p(px(16.))
+                    // ── 一张纸：标题 + 正文，底部一行字 ──
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .gap(px(10.))
                             .rounded(px(12.))
                             .border_1()
                             .border_color(theme.border)
                             .bg(theme.popover)
                             .shadow_md()
                             .overflow_hidden()
-                            .p(px(24.))
+                            .p(px(28.))
+                            // 纸上唯一的一行元信息：状态点（可点切）+ 坐标
                             .child(
                                 h_flex()
                                     .items_center()
@@ -480,22 +576,6 @@ impl Render for WriteView {
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
                                             .child(short_id(&card.id)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(card.status.label().to_string()),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(
-                                                card.provenance.source_kind.label().to_string(),
-                                            ),
                                     ),
                             )
                             .when_some(state.write_title_state.as_ref(), |this, ts| {
@@ -503,7 +583,9 @@ impl Render for WriteView {
                                     Input::new(ts)
                                         .id("write-title")
                                         .w_full()
-                                        .max_w(px(READING_MEASURE)),
+                                        .max_w(px(READING_MEASURE))
+                                        .font_family(READING_FONT)
+                                        .text_2xl(),
                                 )
                             })
                             .when_some(state.write_state.as_ref(), |this, ta| {
@@ -516,21 +598,24 @@ impl Render for WriteView {
                                         .font_family(READING_FONT)
                                         .text_lg()
                                         .line_height(rems(1.75))
-                                        .p(px(14.))
-                                        .rounded(px(10.))
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .bg(theme.background),
+                                        .p(px(0.))
+                                        .bg(gpui::transparent_black())
+                                        .border(px(0.)),
                                 )
                             })
+                            // 底部只有两个词——不是按钮，是字。
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap_4()
+                                    .pt_2()
                                     .child(
-                                        Button::new("write-done")
-                                            .primary()
-                                            .icon(IconName::Check)
-                                            .label("完成")
+                                        div()
+                                            .id("write-done-word")
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .child("完成")
+                                            .hover(|this| this.text_color(theme.foreground))
                                             .on_click(move |_, window, cx| {
                                                 entity_done.update(cx, |s, cx| {
                                                     s.exit_writing(true, window, cx);
@@ -544,97 +629,87 @@ impl Render for WriteView {
                                             }),
                                     )
                                     .child(
-                                        Button::new("write-connect")
-                                            .ghost()
-                                            .icon(IconName::Link2)
-                                            .label("落位")
+                                        div()
+                                            .id("write-connect-word")
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .cursor(CursorStyle::PointingHand)
+                                            .child("落位")
+                                            .hover(|this| this.text_color(theme.foreground))
                                             .on_click(move |_, _, cx| {
                                                 entity_connect.update(cx, |s, cx| {
                                                     s.open_connect(cx)
                                                 });
                                             }),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Esc 完成 · 点状态点切状态"),
                                     ),
                             ),
                     )
-                    // ── 侧栏：需要的卡 ──
+                    // ── 一侧：需要的卡 ──
                     .child(
                         v_flex()
-                            .w(px(300.))
+                            .w(px(260.))
                             .h_full()
-                            .gap(px(8.))
+                            .flex_shrink_0()
+                            .gap(px(4.))
                             .child(
                                 div()
                                     .font_family(MONO_FONT)
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("需要的卡 · {}", needed.len())),
+                                    .child(if needed.is_empty() {
+                                        "还不需要别的卡".to_string()
+                                    } else {
+                                        format!("需要的卡 · {}", needed.len())
+                                    }),
                             )
                             .child(
                                 v_flex()
                                     .flex_1()
                                     .min_h_0()
-                                    .gap(px(8.))
+                                    .gap(px(2.))
                                     .overflow_y_scrollbar()
-                                    .children(needed.iter().enumerate().map(|(i, c)| {
+                                    .children(needed.iter().map(|c| {
                                         let cid = c.id.clone();
                                         let jump = entity.clone();
-                                        let fresh = freshness(c.created);
-                                        v_flex()
-                                            .id(format!("write-needed-{}", i))
-                                            .gap(px(4.))
-                                            .p(px(10.))
-                                            .rounded(px(8.))
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .bg(theme.background)
+                                        let fill = spine_color(
+                                            c.status,
+                                            freshness(c.created),
+                                            theme,
+                                        );
+                                        h_flex()
+                                            .id(format!("write-needed-{}", short_id(&cid)))
+                                            .w_full()
+                                            .h(px(28.))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_2()
+                                            .rounded(px(4.))
                                             .cursor(CursorStyle::PointingHand)
-                                            .hover(|this| this.border_color(theme.link))
+                                            .hover(|this| this.bg(theme.muted))
                                             .on_click(move |_, _, cx| {
                                                 jump.update(cx, |s, cx| {
                                                     s.request_write(&cid, cx)
                                                 });
                                             })
                                             .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .size(px(6.))
-                                                            .rounded_full()
-                                                            .bg(spine_color(
-                                                                c.status,
-                                                                fresh,
-                                                                theme,
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .font_family(MONO_FONT)
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(short_id(&c.id)),
-                                                    ),
+                                                div()
+                                                    .size(px(5.))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(fill),
                                             )
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_sm()
-                                                    .line_clamp(2)
-                                                    .child(c.title.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .line_clamp(3)
-                                                    .child(card_snippet(c)),
+                                                    .child(if c.title.is_empty() {
+                                                        card_snippet(c)
+                                                    } else {
+                                                        c.title.clone()
+                                                    }),
                                             )
                                     })),
                             ),
@@ -648,6 +723,7 @@ impl Render for WriteView {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .bg(gpui::transparent_black())
                         .child(render_connect_picker(&state, &entity, cx)),
                 )
             })
@@ -889,8 +965,6 @@ struct AppState {
     history_cursor: usize,
     /// 呼吸线吸入条草稿；`Some` = 条正在显示。
     capture: Option<CaptureDraft>,
-    /// 呼吸相位：捕捉条显示时在 0/1 间周期翻转，驱动呼吸线动画。
-    breath: bool,
     /// 出手回链选择器；`Some` = 打开中。
     connect: Option<ConnectPicker>,
     /// 选择器筛选输入框状态。
@@ -910,8 +984,6 @@ struct AppState {
     write_state: Option<gpui::Entity<TextareaState>>,
     /// 写作态的标题输入（一卡一念：标题就是一个想法）。
     write_title_state: Option<gpui::Entity<InputState>>,
-    /// 场景① 的落点：桌面右缘常驻的呼吸光条窗。
-    bar_window: Option<gpui::WindowHandle<gpui_kit::base::Root>>,
     /// 场景③ 的写作窗（一次只摊开一张卡的纸页）。
     write_window: Option<gpui::WindowHandle<gpui_kit::base::Root>>,
     /// 写作窗里正在写的那张卡（关窗即回写）。
@@ -928,6 +1000,7 @@ impl AppState {
         cx: &mut gpui::Context<Self>,
         cards_path: &Path,
         capture_signal: Arc<Mutex<Option<CaptureDraft>>>,
+        inner_signal: Arc<Mutex<bool>>,
     ) -> Self {
         let mut cards = load_cards(cards_path);
         cards.extend(seed_cards());
@@ -946,7 +1019,7 @@ impl AppState {
 
         let capture_note_state = cx.new(|cx| TextareaState::new(window, cx));
         let registry_query_state =
-            cx.new(|cx| InputState::new(window, cx).placeholder("筛选：标题 / 正文 / 出处…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("筛选…"));
         let connect_query_state =
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选卡片…"));
         let connect_why_state = cx.new(|cx| {
@@ -972,7 +1045,6 @@ impl AppState {
             history: Vec::new(),
             history_cursor: 0,
             capture: None,
-            breath: false,
             connect: None,
             connect_query_state,
             connect_why_state,
@@ -982,7 +1054,6 @@ impl AppState {
             writing: false,
             write_state: None,
             write_title_state: None,
-            bar_window: None,
             write_window: None,
             write_card: None,
             open_write: None,
@@ -1055,7 +1126,17 @@ impl AppState {
                             }
                         });
                     }
-                    // 呼吸线动画 + 悬浮捕捉卡超时自动存盘。
+                    // 点屏幕右缘那道缝 → 把「里侧」拉回眼前。
+                    if ticks % 4 == 0 {
+                        let tapped = std::mem::take(&mut *inner_signal.lock().unwrap());
+                        if tapped {
+                            let _ = cx.update_window(wnd, |_, _, _| {
+                                // 最小化 = 收进了缝里；点缝 = 再拉开。
+                                platform::activate_our_window();
+                            });
+                        }
+                    }
+                    // 悬浮捕捉卡超时自动存盘。
                     if ticks % 6 == 0 {
                         let _ = cx.update_window(wnd, |_, window, cx| {
                             if let Some(state) = this.upgrade() {
@@ -1080,18 +1161,14 @@ impl AppState {
                                         cx.notify();
                                         Some(handle)
                                     } else {
-                                        // 呼吸：捕捉条在等确认，或光条里有待落位的卡 —— 都在呼吸。
-                                        if state.capture.is_some() || !state.pending().is_empty() {
-                                            state.breath = !state.breath;
-                                            cx.notify();
-                                        }
                                         None
                                     }
                                 });
-                                // ② 关窗与呼吸提示：实体更新之外。
+                                // ② 关窗：实体更新之外。
                                 if let Some(handle) = to_close.flatten() {
                                     handle.update(cx, |_, w, _| w.remove_window()).ok();
-                                    platform::pulse_edge_breath(EDGE_BREATH_MS);
+                                    // 存下来了：一道流光顺线扫过——卡进了线的另一侧。
+                                    platform::pulse_edge_breath(0);
                                 }
                             }
                         });
@@ -1100,6 +1177,14 @@ impl AppState {
             }
         })
         .detach();
+
+        // 开机即同步：上一回留下的待落位卡，一开机就让那道缝喘上气。
+        let n = state.pending().len();
+        platform::set_edge_intensity(if n == 0 {
+            0
+        } else {
+            (96 + n * 24).min(255) as u8
+        });
 
         state
     }
@@ -1209,7 +1294,7 @@ impl AppState {
     fn new_card(&mut self, cx: &mut App) {
         let now = Utc::now();
         let id = NoteId::Timestamp(now.format("%Y%m%d%H%M%S").to_string());
-        let card = Card::new(
+        let mut card = Card::new(
             id,
             CardKind::Permanent,
             "",
@@ -1225,6 +1310,8 @@ impl AppState {
             },
             now,
         );
+        // 自己开笔写的卡不是等着被消化的种子：一出生就是成品，不进待落位。
+        card.status = CardStatus::Linked;
         self.cards.insert(0, card);
         self.selected = Some(0);
         self.persist_cards();
@@ -1362,7 +1449,7 @@ impl AppState {
         let has_content = draft.got_text || draft.media_dib.is_some();
         if !has_content {
             // 没选中内容：不开卡，只轻呼吸一下示意「听到了」。
-            platform::pulse_edge_breath(EDGE_BREATH_EMPTY_MS);
+            platform::pulse_edge_breath(0);
             cx.notify();
             return CaptureAction::Close(close_old);
         }
@@ -1458,6 +1545,8 @@ impl AppState {
         self.cards.insert(0, card);
         self.selected = Some(0);
         self.persist_cards();
+        // 写入的瞬间：一道流光顺线扫过——这张卡进了线的另一侧。
+        platform::pulse_edge_breath(0);
         self.capture_note_state
             .update(cx, |state, cx| state.set_value("", window, cx));
         if let Some(id) = self.current().map(|c| c.id.clone()) {
@@ -1498,7 +1587,7 @@ impl AppState {
             self.notify_self(cx);
             return;
         }
-        // 只认写作窗里那张纸：主窗是书架，不存在「当前卡」可挂。
+        // 只认写作窗里那张纸：主窗是「里侧」的容器，挂靠以正在写的那张为准。
         let Some(from) = self.write_card.clone().or_else(|| self.current().map(|c| c.id.clone())) else {
             return;
         };
@@ -1526,66 +1615,14 @@ impl AppState {
     /// 卡片库落盘（单文件整体覆写）。失败静默——MVP 不阻断交互。
     fn persist_cards(&self) {
         let _ = save_cards(&self.cards_path, &self.cards);
-    }
-}
-
-/// 根视图：一张卡即界面的持有者，订阅 `AppState` 以在状态变化时重渲染。
-struct RootView {
-    state: gpui::Entity<AppState>,
-}
-
-impl RootView {
-    fn new(state: gpui::Entity<AppState>, cx: &mut gpui::Context<Self>) -> Self {
-        cx.observe(&state, |_, _, cx| cx.notify()).detach();
-        Self { state }
-    }
-}
-
-impl gpui::Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
-        let state = self.state.read(cx);
-        let state_entity = self.state.clone();
-        let theme = cx.theme();
-
-        // Esc 在根元素的 paint 阶段注册（on_key_down 内部转调 window.on_key_event，
-        // 不能在 render 顶层直接调，否则 Prepaint 阶段触发 debug_assert_paint panic）。
-        let esc_entity = state_entity.clone();
-        // 主窗口 = 场景② 书架：不再身兼浏览单卡 / 整理台 / 重映三职，轻装上阵。
-        v_flex()
-            .relative()
-            .size_full()
-            .bg(desk_color(theme))
-            .text_color(theme.foreground)
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if event.keystroke.key == "Escape" {
-                    esc_entity.update(cx, |state, cx| {
-                        if state.connect.is_some() {
-                            state.cancel_connect(window, cx);
-                        } else if state.capture.is_some() {
-                            state.cancel_capture(window, cx);
-                        }
-                    });
-                }
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .p(px(8.))
-                    .child(
-                        v_flex()
-                            .size_full()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(theme.border)
-                            .bg(theme.background)
-                            .overflow_hidden()
-                            .shadow_md()
-                            .child(render_title_bar(&state, cx))
-                            .child(render_shelf(&state, &state_entity, cx))
-                            .child(render_toolbar(&state, &state_entity, cx)),
-                    ),
-            )
+        // 待落位的存量决定屏幕右缘那道缝要不要喘气。
+        let n = self.pending().len();
+        let intensity = if n == 0 {
+            0
+        } else {
+            (96 + n * 24).min(255) as u8
+        };
+        platform::set_edge_intensity(intensity);
     }
 }
 
@@ -1781,246 +1818,6 @@ fn capture_card_content(
         .child(footer)
 }
 
-/// 一排书架：月份标签 + 立在架板上的书脊。
-fn shelf_row(
-    month: String,
-    cards: Vec<&Card>,
-    entity: &gpui::Entity<AppState>,
-    theme: &Theme,
-) -> Div {
-    v_flex()
-        .w_full()
-        .gap(px(10.))
-        .child(
-            div()
-                .font_family(MONO_FONT)
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!("{} · {} 本", month, cards.len())),
-        )
-        .child(
-            h_flex()
-                .flex_wrap()
-                .gap(px(10.))
-                .children(cards.iter().map(|card| {
-                    let cid = card.id.clone();
-                    let cid_label = short_id(&cid);
-                    let jump = entity.clone();
-                    let fresh = freshness(card.created);
-                    let fill = spine_color(card.status, fresh, theme);
-                    // 书脊上的字：按底色明暗自动取黑或白，两种主题都不糊。
-                    let on_fill = if fill.l > 0.5 {
-                        gpui::black()
-                    } else {
-                        gpui::white()
-                    };
-                    v_flex()
-                        .id(format!("shelf-{}", cid_label))
-                        .w(px(74.))
-                        .h(px(150.))
-                        .gap(px(4.))
-                        .p(px(8.))
-                        .rounded(px(4.))
-                        .bg(fill)
-                        .text_color(on_fill)
-                        .cursor(CursorStyle::PointingHand)
-                        .hover(|this| this.border_1().border_color(theme.link))
-                        .on_click(move |_, _, cx| {
-                            jump.update(cx, |s, cx| s.request_write(&cid, cx));
-                        })
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_xs()
-                                .opacity(0.75)
-                                .child(cid_label),
-                        )
-                        .child(
-                            div()
-                                .font_family(READING_FONT)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .line_clamp(4)
-                                .child(if card.title.is_empty() {
-                                    card_snippet(card)
-                                } else {
-                                    card.title.clone()
-                                }),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_xs()
-                                .opacity(0.7)
-                                .child(card.status.label().to_string()),
-                        )
-                })),
-        )
-        // 架板：书是「立」在一条板上的。
-        .child(div().h(px(3.)).w_full().rounded(px(2.)).bg(theme.border))
-}
-
-/// 场景② 书架：主窗口 = 一座书架，所有卡都立在架上。
-///
-/// **色相 = 状态**（待处理朱砂 / 整理中琥珀 / 已连接蓝 / 已归档灰），
-/// **明度 = 新鲜度**（越新越亮）——两个通道各编码一个维度。
-/// 点一本 → 开写作窗（场景③）；捕获进来的卡在边缘光条里，落位后才上架。
-fn render_shelf(
-    state: &AppState,
-    state_entity: &gpui::Entity<AppState>,
-    cx: &App,
-) -> Div {
-    let theme = cx.theme();
-    let entity = state_entity.clone();
-    let shown = state.filtered_cards(cx);
-    let querying = !state.registry_query(cx).is_empty();
-
-    // 按月分排（新收的在上排），每排一条架板。
-    let mut months: Vec<(String, Vec<&Card>)> = Vec::new();
-    for c in &shown {
-        let key = c.created.format("%Y-%m").to_string();
-        if let Some((_, v)) = months.iter_mut().find(|(k, _)| *k == key) {
-            v.push(c);
-        } else {
-            months.push((key, vec![c]));
-        }
-    }
-
-    div()
-        .flex_1()
-        .min_h_0()
-        .child(
-            div()
-                .size_full()
-                .overflow_y_scrollbar()
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .px_6()
-                        .py_6()
-                        .child(
-                            v_flex()
-                                .w_full()
-                                .max_w(px(1120.))
-                                .gap(px(20.))
-                                // 刊头：名称 + 计数 + 搜索
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Icon::new(IconName::Layers)
-                                                .size_5()
-                                                .text_color(theme.foreground),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(READING_FONT)
-                                                .text_2xl()
-                                                .font_weight(FontWeight::BOLD)
-                                                .child("书架"),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(MONO_FONT)
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("SHELF"),
-                                        )
-                                        .child(div().flex_1())
-                                        .child(
-                                            div()
-                                                .font_family(MONO_FONT)
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(if querying {
-                                                    format!(
-                                                        "命中 {} / {}",
-                                                        shown.len(),
-                                                        state.cards.len()
-                                                    )
-                                                } else {
-                                                    format!("{} 本", state.cards.len())
-                                                }),
-                                        ),
-                                )
-                                // 图例：颜色 = 状态，明暗 = 新鲜度
-                                .child(
-                                    h_flex()
-                                        .gap_3()
-                                        .child(legend_dot("待处理", CardStatus::Inbox, theme))
-                                        .child(legend_dot("整理中", CardStatus::Organizing, theme))
-                                        .child(legend_dot("已连接", CardStatus::Linked, theme))
-                                        .child(legend_dot("已归档", CardStatus::Archived, theme))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child("· 越亮 = 越新"),
-                                        ),
-                                )
-                                .child(
-                                    Input::new(&state.registry_query_state)
-                                        .id("shelf-query")
-                                        .w_full(),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("点一本 → 开写作窗 · 待处理的卡在右缘光条里"),
-                                )
-                                .when(state.cards.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("架上一本也没有——去别处选中文字按 ⌥⇧C，或在工具栏点「新卡」。"),
-                                    )
-                                })
-                                .when(!state.cards.is_empty() && shown.is_empty(), |this| {
-                                    this.child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("没有命中的书——换个词试试。"),
-                                    )
-                                })
-                                .children(
-                                    months
-                                        .into_iter()
-                                        .map(|(month, cards)| {
-                                            shelf_row(month, cards, &entity, theme)
-                                        }),
-                                ),
-                        ),
-                ),
-        )
-}
-
-/// 图例里的一颗状态点（色相 = 状态）。
-fn legend_dot(label: &'static str, status: CardStatus, theme: &Theme) -> Div {
-    h_flex()
-        .items_center()
-        .gap_1()
-        .child(
-            div()
-                .size(px(7.))
-                .rounded_full()
-                .bg(spine_color(status, 1., theme)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(label),
-        )
-}
-
-
 /// 出手回链选择器：覆盖在当前卡之上，筛选目标卡 + 选关系即建边。
 fn render_connect_picker(
     state: &AppState,
@@ -2185,72 +1982,6 @@ fn relation_button(
         })
 }
 
-/// 卡头（自定义标题栏，替代被 `appears_transparent` 隐藏的系统标题栏）：
-/// - 左侧品牌区可拖拽移动窗口（Win32 `WM_NCLBUTTONDOWN + HTCAPTION`）；
-/// - 品牌之后是 ID 面包屑：你在哪张卡 / 哪个视图（防迷路）；
-/// - 右侧手绘最小化 / 最大化 / 关闭按钮。
-fn render_title_bar(state: &AppState, cx: &App) -> impl gpui::IntoElement {
-    let theme = cx.theme();
-    // 主窗恒为书架：面包屑只报「架上几本、几本待落位」。
-    let pending = state.pending().len();
-    let crumb = if pending > 0 {
-        format!("书架 · {} 本 · {} 待落位", state.cards.len(), pending)
-    } else {
-        format!("书架 · {} 本", state.cards.len())
-    };
-    h_flex()
-        .id("app-titlebar")
-        .h(px(38.))
-        .w_full()
-        .flex_shrink_0()
-        .items_center()
-        .justify_between()
-        .px_3()
-        .bg(theme.background)
-        .border_b_1()
-        .border_color(theme.border)
-        .child(
-            h_flex()
-                .flex_1()
-                .h_full()
-                .items_center()
-                .gap_2()
-                .min_w(px(0.))
-                .cursor(CursorStyle::OpenHand)
-                .on_mouse_down(MouseButton::Left, |_, _, _| {
-                    platform::begin_window_drag();
-                })
-                .child(render_logo_mark(cx))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::BOLD)
-                        .child("无相笔记"),
-                )
-                .child(
-                    div()
-                        .font_family(MONO_FONT)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            state
-                                .current()
-                                .map(|c| short_id(&c.id))
-                                .unwrap_or_default(),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(crumb),
-                ),
-        )
-        .child(render_window_controls(cx))
-}
-
-/// 标题栏右侧的三个窗口控制按钮。
 fn render_window_controls(cx: &App) -> impl gpui::IntoElement {
     let theme = cx.theme();
     h_flex()
@@ -2316,62 +2047,6 @@ fn render_logo_mark(cx: &App) -> impl gpui::IntoElement {
 }
 
 /// 卡脚：前后张导航（环形序列是兜底路径，主路径是卡身里的顺链摸瓜）。
-
-/// 底部工具栏：登记册 / 重映 / 历史轨迹（上一步·下一步）。
-/// 书架的工具栏：只留「新卡」——整理、重映、历史都随三态切换一起退役，
-/// 各自归位到光条（待处理）与写作窗（编辑）。
-fn render_toolbar(
-    _state: &AppState,
-    state_entity: &gpui::Entity<AppState>,
-    cx: &App,
-) -> impl gpui::IntoElement {
-    let theme = cx.theme();
-    let entity_new = state_entity.clone();
-    let entity_pending = state_entity.clone();
-    h_flex()
-        .h(px(34.))
-        .flex_shrink_0()
-        .items_center()
-        .gap_2()
-        .px_3()
-        .bg(theme.background)
-        .border_t_1()
-        .border_color(theme.border)
-        .child(
-            Button::new("tool-new")
-                .ghost()
-                .icon(IconName::Plus)
-                .label("新卡")
-                .on_click(move |_, _window, cx| {
-                    entity_new.update(cx, |state, cx| {
-                        state.new_card(cx);
-                        // 新卡直接进写作窗（场景③）。
-                        if let Some(id) = state.current().map(|c| c.id.clone()) {
-                            state.request_write(&id, cx);
-                        }
-                    });
-                }),
-        )
-        .child(div().flex_1())
-        .child(
-            Button::new("tool-first-pending")
-                .ghost()
-                .icon(IconName::Sparkles)
-                .label("处理待落位")
-                .on_click(move |_, _, cx| {
-                    entity_pending.update(cx, |s, cx| {
-                        if let Some(id) = s.pending().first().map(|c| c.id.clone()) {
-                            s.request_write(&id, cx);
-                        }
-                    });
-                }),
-        )
-}
-
-/// 「待处理」提示条：临时 / 整理中的卡片，正文之后显示。
-///
-/// 游戏加载提示式——单行小字轮播三问（约 2.4s 一换，见轮询任务的
-/// `tip_index` 推进），呼吸点轻脉动，纸片质感但轻到几乎不占注意力。
 
 /// 卡片唯一坐标的短形式（取尾部 4 位，卡头 / 卡脚 / 卡身共用）。
 fn short_id(id: &NoteId) -> String {
@@ -2481,9 +2156,16 @@ fn main() {
 
             let cards_path = PathBuf::from("data/cards.json");
             let capture_signal = Arc::new(Mutex::new(None));
+            // 点屏幕右缘那道缝 → 拉开线的另一侧（开窗在轮询里做，这里只发信号）。
+            let inner_signal = Arc::new(Mutex::new(false));
 
-            // 屏幕边缘呼吸线：阅读场景下的唯一反馈通道（独立线程，永不抢焦点）。
-            platform::spawn_edge_breath();
+            // 屏幕右缘的细线：常驻的一道缝，有待落位的卡时泛光呼吸。
+            platform::spawn_edge_thread({
+                let signal = Arc::clone(&inner_signal);
+                move || {
+                    *signal.lock().unwrap() = true;
+                }
+            });
 
             // 全局热键 ⌥⇧C：命中即模拟 Ctrl+C 复制前台选区，连同出处线索写进共享槽。
             // 命中后**不**把主窗口拉到前台——阅读场景由边缘呼吸线作答。
@@ -2501,10 +2183,30 @@ fn main() {
                 }
             });
 
+            // 「里侧」的尺寸：一只手掌大小的册子，不是一块占满屏幕的工作台。
+            let inner_size = size(px(680.), px(560.));
+            let display = cx
+                .displays()
+                .first()
+                .map(|d| d.bounds())
+                .unwrap_or_else(|| Bounds {
+                    origin: point(px(0.), px(0.)),
+                    size: size(px(1920.), px(1080.)),
+                });
+            let inner_origin = point(
+                display.origin.x
+                    + ((display.size.width - inner_size.width) / 2.).max(px(0.)),
+                display.origin.y
+                    + ((display.size.height - inner_size.height) / 2.).max(px(0.)),
+            );
             gpui_kit::open_window(
                 WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: inner_origin,
+                        size: inner_size,
+                    })),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("无相笔记 · EmptyNotes".into()),
+                        title: Some("无相笔记".into()),
                         appears_transparent: true,
                         ..Default::default()
                     }),
@@ -2513,15 +2215,18 @@ fn main() {
                 cx,
                 |window, cx| {
                     let state = cx.new(|cx| {
-                        AppState::new(window, cx, &cards_path, Arc::clone(&capture_signal))
+                        AppState::new(
+                            window,
+                            cx,
+                            &cards_path,
+                            Arc::clone(&capture_signal),
+                            Arc::clone(&inner_signal),
+                        )
                     });
                     let weak = state.downgrade();
                     state.update(cx, |s, _| s.bind(weak));
-                    // 场景① 的落点：边缘光条常驻（待处理的卡在这里呼吸）。
-                    if let Some(h) = open_bar_window(&state, cx) {
-                        state.update(cx, |s, _| s.bar_window = Some(h));
-                    }
-                    cx.new(|cx| RootView::new(state.clone(), cx))
+                    // 开机即是「里侧」：线的另一边摊开着，卡片都在里面。
+                    cx.new(|cx| InnerView::new(state.clone(), cx))
                 },
             )
             .expect("failed to open EmptyNotes window");
